@@ -25,6 +25,8 @@ class StepDriver:
         self.current: Optional[str] = None     # label being executed (None = stopped)
         self.last_done = 0.0                   # time.time() when the last step ended
         self.n_steps = 0
+        self.n_refused = 0                     # steps not started: the car link was not fresh
+        self.refused_t = 0.0
         self._busy = threading.Event()
         self._abort = threading.Event()
 
@@ -32,8 +34,19 @@ class StepDriver:
     def busy(self) -> bool:
         return self._busy.is_set()
 
+    def _link_ok(self) -> bool:
+        can_move = getattr(self.car, "can_move", None)       # CarLink: car answered within fresh_s
+        return can_move is None or bool(can_move())
+
+    def _refuse(self):
+        self.n_refused += 1
+        self.refused_t = time.time()
+
     def execute(self, label: str) -> bool:
         if self.busy or label not in CAR_CMD:
+            return False
+        if not self._link_ok():                 # never start a step on a link that has gone quiet
+            self._refuse()
             return False
         self._busy.set()
         self._abort.clear()
@@ -42,9 +55,12 @@ class StepDriver:
 
     def _run(self, label: str):
         try:
+            if self.car.send_command(CAR_CMD[label], force=True) is False:
+                self.car.send_command("0", force=True)       # refused / write failed: make sure it is stopped
+                self._refuse()
+                return
             self.current = label
             self.n_steps += 1
-            self.car.send_command(CAR_CMD[label], force=True)
             self._abort.wait(self.step_s.get(label, 0.4))
             self.car.send_command("0", force=True)
             self.current = None

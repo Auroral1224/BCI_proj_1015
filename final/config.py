@@ -61,10 +61,21 @@ DEFAULT_PROFILE = {
     # Thresholds are set per operator by final/hybrid_calibrate.py.
     "hybrid": {
         # turns_by "clench" (default, 12/11): clench x1 / x2 / x3 = forward / left / right, blinks ignored;
-        # "blink": clench = forward, blink x2 / x3 = left / right (the clench2 / clench3 entries are ignored)
+        # "blink": clench = forward, blink x2 = left, long blink (eyes shut) = right
+        # (the clench2 / clench3 entries are ignored). 12/15: the long blink replaced blink x3, which
+        # failed too often; to go back, map "blink3" and set "blink_long" to "".
+        # "mixed" (12/15): mixed_actions below - clench once OR alpha (eyes closed) = forward,
+        # clench twice = right, blink twice = left.
         "turns_by": "clench",
         "actions": {"clench": "forward", "clench2": "left", "clench3": "right",
-                    "blink2": "left", "blink3": "right"},  # others: no action
+                    "blink2": "left", "blink_long": "right"},  # others: no action
+        "mixed_actions": {"clench": "forward", "alpha": "forward", "clench2": "right", "blink2": "left"},
+        # alpha (eyes closed, final/hybrid.py AlphaDetector): 8-13 Hz / 4-30 Hz power on these channels
+        "alpha_channels": ["O1", "O2"],
+        "alpha_ratio": 0.6,            # ... above this (hybrid_calibrate sets it per operator)
+        "alpha_win_s": 1.0,            # ... over the newest second
+        "alpha_hold_s": 0.3,           # ... for this long = one FORWARD step (once per eye closure)
+        "alpha_release_s": 0.5,        # ... then below it this long (eyes open) before the next one
         "clench_combo_gap_s": 0.8,     # relax gap (release -> next clench) below this = same combo;
                                        # a single clench is sent this long after its release
         "clench_band": [30.0, 200.0],  # Hz, EMG band (60 Hz and harmonics are notched out)
@@ -76,7 +87,10 @@ DEFAULT_PROFILE = {
         "blink_channel": "Fp1",
         "blink_uv": 80.0,              # blink peak height on the low-passed blink channel
         "combo_gap_s": 0.7,            # blinks closer than this belong to the same combo
-        "combo_lock_s": 0.25,          # a 3-blink combo is sent at once; blinks this soon after it are dropped
+        "combo_lock_s": 0.25,          # the largest blink combo is sent at once; blinks this soon after it are dropped
+        "long_blink_s": 0.8,           # eyes shut this long = long blink (a blink lasts 0.1-0.4 s)
+        "long_blink_uv": None,         # blink channel this far above its level before = eyes shut
+                                       # (None = 0.5 x blink_uv; hybrid_calibrate sets it)
         "queue_s": 1.5,                # a command blocked by the previous step waits this long, then is dropped
         "blink_guard_s": 0.3,          # blinks this close to EMG activity are ignored (a clench smears into Fp1),
         "blink_guard_level": 1.0,      # ... where EMG activity = level >= this fraction of clench_uv
@@ -112,6 +126,12 @@ def load_profile(name: str = "default") -> dict:
     with open(path, encoding="utf-8") as f:
         prof = _merge(DEFAULT_PROFILE, json.load(f))
     print(f"[INFO] Loaded profile: {path}")
+    acts = prof.get("hybrid", {}).get("actions", {})
+    if acts.get("blink3") and acts.get("blink_long"):        # profile saved before 12/15: one of the two
+        print(f"[INFO] blink x3 = {acts['blink3']} replaced by the long blink (eyes shut "
+              f"{prof['hybrid'].get('long_blink_s', 0.8):g} s) = {acts['blink_long']}; "
+              "to keep blink x3 set \"blink_long\": \"\" in the profile")
+        acts["blink3"] = ""
     return prof
 
 

@@ -8,6 +8,10 @@
 - [ ] 車已藍牙配對（HC-05/06，PIN 1234/0000）；`py manual_test.py --list-ports` 看得到 COM
 - [ ] **CECNL1 = 目前這台車**（筆電上是 COM7）；程式預設用車名找 COM，換車加 `--car-name CECNL3` 或 `--port COM?`
 - [ ] 帶：筆電＋充電器、車＋充飽電池、導電膠、棉花棒、延長線、隨身碟（備份資料）
+- [ ] **藍牙省電關掉（每台筆電做一次）**：系統管理員 PowerShell 執行
+      `powershell -ExecutionPolicy Bypass -File final\bt_power_fix.ps1`（只檢查：加 `-Check`）。
+      開程式時若印出紅字 `WARNING: Windows may switch the Bluetooth adapter off` / `USB selective suspend is on`，就是還沒做
+- [ ] 比賽時**中斷 AirPods／藍牙耳機**（音訊佔用同一個藍牙無線電，最容易讓車子斷線）；藍牙滑鼠可以留著
 
 ## 到實驗室架設（約 10 分鐘）
 1. 車開電源 → 放在賽道起點。
@@ -20,8 +24,12 @@
 ```
 py -m final.hybrid_car --profile mockhybrid --mock-eeg --sim     # 真車＋模擬 EEG，只看連線；ESC 結束
 ```
-畫面右上角一直顯示「**車子最後回應 x.x 秒前**」（灰＝正常、黃＝超過 1 秒、紅＝斷線，紅時每 2 秒嗶一聲）。
-斷線後程式會：停住（DISARMED）→ 等 1 秒 → 每 2 秒重連一輪 → **連續 3 輪失敗自動把 Windows 藍牙關掉再開**（約 1–3 秒）→
+畫面右上角一直顯示「**車子最後回應 x.x 秒前**」（灰＝正常、黃＝超過 0.6 秒、紅＝斷線，紅時每 2 秒嗶一聲）。
+**車子沒回應 0.8 秒**（每 0.25 秒送一次停止確認）：程式立刻 DISARMED、紅條「車子沒有回應，正在重送停止」，連線**不關閉**，每 0.2 秒重送停止 '0'，
+最多 5 秒：短暫的藍牙卡頓自己恢復時，車子會馬上收到停止，綠條「已重新連線」（紀錄是 `recovered`，不用重開 COM）。
+車子超過 0.6 秒沒回應時，程式**不會送出新的移動指令**（畫面顯示 `[car not answering]`、`refused N`）。
+車子明明正常卻常常跳 DISARMED（紀錄裡很多 `stalled`）：加 `--link-timeout 1.2` 放寬。
+5 秒後還是沒回應（或 COM 出錯）才算斷線：關掉 COM → 等 1 秒 → 每 2 秒重連一輪 → **連續 3 輪失敗自動把 Windows 藍牙關掉再開**（約 1–3 秒）→
 還是不行就出現**紅色大框「請到 Windows 藍牙設定重新連線 CECNL1」**：到「設定 → 藍牙與裝置」按車子的「連線」，
 **程式會自己接上，不用重開**。接回後綠條「已重新連線」，按 SPACE 才會再動。
 
@@ -129,8 +137,22 @@ py -m final.step_test --profile <名字>          # 文字介面：輸入後按 
 ---
 
 ## 附錄 A：舊對應（咬牙前進、眨眼轉彎）
-profile 的 `"hybrid": {"turns_by": "blink"}`（或 `hybrid_car --turns-by blink`）：咬一下＝前進、眨兩下＝左、眨三下＝右。
+profile 的 `"hybrid": {"turns_by": "blink"}`（或 `hybrid_car --turns-by blink`）：咬一下＝前進、眨兩下＝左、**長眨眼（閉眼約 1 秒再張開）＝右**。
+12/15 起長眨眼取代眨三下（眨三下常漏一下或黏在一起）。閉眼滿 0.8 秒就送出右轉，不用等張開；閉眼不到約 0.5 秒不算。
+眨兩下在第二下就送出；眨三下會變成「左轉＋眨太多下」警告。畫面上「eyes shut」條和「eyes shut x.x / 0.8 s」顯示閉眼多久。
+校正（`hybrid_calibrate --turns-by blink`）改錄「閉眼 1 秒」×5，設定 `long_blink_uv`；想改回眨三下：profile 的 actions 設 `"blink3": "right", "blink_long": ""`。
 需要 **Fp1** 接觸良好。12/8 實測放鬆時眨眼誤觸 16 次/分、說話 24 次/分，所以不再是預設。
+
+## 附錄 C：混合對應（12/15：咬牙或 alpha 前進、咬兩下右、眨兩下左）
+profile 的 `"hybrid": {"turns_by": "mixed"}`（`test.json` 已設定；或 `hybrid_car --turns-by mixed`）：
+- **前進**：咬一下，**或閉眼放鬆約 1.5–2 秒**（O1/O2 的 alpha 波，8–12 Hz）。一次閉眼只走一步；張開眼 0.5 秒後才能再用。
+- **右轉**：咬兩下（第二下就送出）。咬三下＝右轉＋「咬太多下」。
+- **左轉**：眨兩下（第二下就送出）。閉眼不會被當成眨眼。
+- 需要 **Fp1**（眨眼）和 **O1、O2**（alpha）接觸良好；畫面有「alpha O1/O2」條（綠＝超過門檻）。
+- 校正：`py -m final.lab_day --subject <名字>`（profile 是 mixed 時自動錄：咬一下、咬兩下、眨兩下、**閉眼到嗶聲** 各 5 次，約 4 分鐘）。
+  摘要會印 alpha 門檻；若出現「Eyes-closed alpha is not clearly above eyes-open alpha」，代表這個人的 alpha 不明顯（約 1 成的人），只用咬牙前進。
+- 閉眼時看不到賽道：只在直線、車在可控位置時用 alpha 前進。
+- 模擬：`hybrid_car --profile mockhybrid --mock-eeg --mock-car --turns-by mixed`，E＝閉眼 2.5 秒。
 
 ## 附錄 B：SSVEP（12/8 沒有反應，保留）
 ```

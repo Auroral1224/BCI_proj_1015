@@ -227,6 +227,22 @@ class EEGSource:
             last = ev["start"] + int(0.4 * self.fs)                  # peak + 150 ms: blink is over
         return first, last
 
+    def mock_long_blink(self, dur_s: float = 1.0, uv: Tuple[float, float] = (90.0, 150.0),
+                        lead_s: float = 0.05) -> Tuple[int, int]:
+        """Eyes held shut for dur_s: Fp1 rises like a blink (0.1 s), stays up, falls on opening.
+        Returns (start, end) sample index."""
+        ev = self._schedule({"kind": "shut", "dur_s": dur_s + 0.1, "uv": self._art_rng.uniform(*uv)}, lead_s)
+        return ev["start"], ev["end"]
+
+    def mock_eyes_shut(self, dur_s: float = 2.5, uv: Tuple[float, float] = (90.0, 150.0),
+                       alpha_uv: float = 13.0, lead_s: float = 0.05) -> Tuple[int, int]:
+        """Eyes closed for dur_s: the Fp1 step of mock_long_blink plus 10 Hz alpha on O1 / O2 / Pz,
+        rising from 0.3 s after closing (0.3 s ramp) until the eyes open. Returns (start, end)."""
+        s, e = self.mock_long_blink(dur_s, uv, lead_s)
+        if dur_s > 0.4:
+            self._schedule({"kind": "alpha", "dur_s": dur_s - 0.3, "uv": alpha_uv}, lead_s + 0.3)
+        return s, e
+
     def _mock_artifacts(self, made: int, due: int, idx: dict) -> np.ndarray:
         out = np.zeros((self.n_ch, due))
         n = np.arange(made, made + due)
@@ -240,6 +256,19 @@ class EEGSource:
             tt = (n[m] - e["start"]) / self.fs                       # time since event start
             if e["kind"] == "blink":                                # Gaussian, sigma 60 ms, peak at 0.25 s
                 shape = e["uv"] * np.exp(-0.5 * ((tt - 0.25) / 0.06) ** 2)
+                for name, g in self.BLINK_GAIN.items():
+                    if name in idx:
+                        out[idx[name], m] += g * shape
+            elif e["kind"] == "alpha":                              # 10 Hz on the occipital channels
+                env = np.clip(np.minimum(tt, e["dur_s"] - tt) / 0.3, 0.0, 1.0)
+                tabs = n[m] / self.fs
+                for name, g in {"O1": 1.0, "O2": 1.0, "Pz": 0.7}.items():
+                    if name in idx:
+                        out[idx[name], m] += g * e["uv"] * env * np.sin(2 * np.pi * 10.0 * tabs + idx[name])
+            elif e["kind"] == "shut":                               # plateau with 0.1 s raised-cosine edges
+                d = e["dur_s"]
+                edge = np.clip(np.minimum(tt, d - tt) / 0.1, 0.0, 1.0)
+                shape = e["uv"] * 0.5 * (1 - np.cos(np.pi * edge))
                 for name, g in self.BLINK_GAIN.items():
                     if name in idx:
                         out[idx[name], m] += g * shape

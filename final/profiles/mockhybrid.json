@@ -33,7 +33,7 @@
     "actions": {
       "clench": "forward",
       "blink2": "left",
-      "blink3": "right"
+      "blink_long": "right"
     },
     "clench_band": [
       30.0,

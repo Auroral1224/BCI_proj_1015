@@ -34,6 +34,26 @@ settings; the rounds go on, so a manual reconnect is picked up without restartin
 Every event (connect / probe / lost / reopen_try / reopen_fail + error / reconnected /
 bt_reset / speed_setup) and a status row every second go to log_path (CSV), if given.
 
+Keeping the car from running away (12/15, PC side only: the firmware has no timeout of its own):
+  * STOP resend: a STOP '0' whose echo has not come back is sent again every stop_retry_s
+    (0.2 s) instead of waiting for the next heartbeat
+  * quick detection (12/15): heartbeat_s 0.25 s (was 0.5), timeout_s 0.8 s (was 2 s) = 4 STOPs
+    in a row without an echo. A healthy HC-05 echoes in well under 0.1 s; a false stall only
+    disarms (the port stays open), so it is cheap. Tune with hybrid_car --link-timeout
+  * stall, not close: no reply for timeout_s (0.8 s, or a write timeout) = STALLED. The program
+    disarms at once (on_lost), but the port stays open and '0' keeps going out every
+    stop_retry_s for up to hold_open_s (5 s). Short Bluetooth stalls clear by themselves, and
+    the queued STOPs reach the car the moment they do. Closing the port, as before, threw those
+    STOPs away and turned a short stall into a full reopen while the car kept driving. If the
+    car answers again: the usual 3 STOPs + speed setup, still DISARMED (event "recovered").
+    Only after hold_open_s, or a real port error, is the port closed and reopened as above
+  * fresh link for every move: '1' / '3' / '4' are refused (can_move() False, event
+    "move_refused") unless the car answered within fresh_s (0.6 s; the 0.25 s heartbeat keeps that
+    true on a healthy link). A step is never started on a link that has already gone quiet
+  * power saving: power_warnings() checks whether Windows may switch the Bluetooth adapter off
+    to save power, and whether USB selective suspend is on (both drop the car's link); they
+    are printed at start (event "power_warning"). final/bt_power_fix.ps1 turns both off.
+
 core/car_serial.py is the teammates' module and is not modified: only its port ranking
 and handshake helpers are reused.
 """
@@ -59,6 +79,7 @@ except ImportError:            # pragma: no cover - pyserial is a requirement
 MAC_RE = re.compile(r"DEV_([0-9A-F]{12})", re.I)
 EXCLUDE_HINTS = ("ftdi", "vid:pid=0403", "vid_0403")   # Cygnus EEG receiver (FTDI USB serial)
 INCOMING_MAC = "000000000000"                           # BTHENUM ports without a remote device
+MOVE_CMDS = ("1", "2", "3", "4")                        # forward / backward / left / right
 
 
 def _describe(p) -> str:
@@ -154,6 +175,40 @@ def bt_radio_cycle(off_s: float = 2.0, timeout_s: float = 25.0) -> Tuple[bool, s
     return ok, line or ("error: " + (err[-1] if err else f"exit {r.returncode}"))
 
 
+_POWER_PS = r"""$pm = Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue
+Get-PnpDevice -Class Bluetooth -PresentOnly -ErrorAction SilentlyContinue |
+  Where-Object { $_.InstanceId -match '^(USB|PCI)\\' } | ForEach-Object {
+    $id = $_.InstanceId
+    $e = $pm | Where-Object { $_.InstanceName -like ($id + '*') } | Select-Object -First 1
+    if ($e -ne $null -and $e.Enable) { 'RADIO_PM|' + $_.FriendlyName }
+  }
+$q = powercfg /q SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226
+'USBSS|' + (($q | Select-String -Pattern '0x[0-9a-fA-F]{8}' -AllMatches).Matches.Value -join ',')
+"""
+
+
+def power_warnings(timeout_s: float = 15.0) -> List[str]:
+    """Windows power-saving settings that can drop the car's Bluetooth link (read only, never raises):
+    'allow the computer to turn off this device' on the Bluetooth adapter, USB selective suspend."""
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _POWER_PS],
+                           capture_output=True, timeout=timeout_s, encoding="utf-8", errors="replace")
+    except Exception:
+        return []
+    out = []
+    for line in (r.stdout or "").splitlines():
+        kind, _, val = line.strip().partition("|")
+        if kind == "RADIO_PM":
+            out.append(f"Windows may switch the Bluetooth adapter off to save power ({val})")
+        elif kind == "USBSS":
+            vals = [v for v in val.split(",") if v]
+            if len(vals) >= 2 and any(int(v, 16) != 0 for v in vals[-2:]):
+                out.append("USB selective suspend is on (" + ", ".join(
+                    f"{side} {'on' if int(v, 16) else 'off'}" for side, v in zip(("plugged in", "battery"),
+                                                                                 vals[-2:])) + ")")
+    return out
+
+
 def speed_kwargs(prof: dict) -> dict:
     """CarLink keyword arguments for the profile's turning speed (profile "car" section)."""
     car = prof.get("car", {})
@@ -163,13 +218,19 @@ def speed_kwargs(prof: dict) -> dict:
 
 class CarLink:
     def __init__(self, port: Optional[str] = None, mock: bool = False, car_name: Optional[str] = None,
-                 heartbeat_s: float = 0.5, timeout_s: float = 2.0, reconnect_s: float = 2.0,
+                 heartbeat_s: float = 0.25, timeout_s: float = 0.8, reconnect_s: float = 2.0,
                  baudrate: int = 9600, verbose: bool = True, speed_down: int = 0, reset_up: int = 0,
                  on_tx: Optional[Callable[[str], None]] = None, setup_gap_s: float = 0.1,
                  log_path: Optional[Path] = None, allow_no_echo: bool = False, bt_reset: str = "auto",
                  reopen_delay_s: float = 1.0, open_timeout_s: float = 8.0, probe_tries: int = 3,
-                 bt_reset_after: int = 3, mock_echo: bool = True):
+                 bt_reset_after: int = 3, mock_echo: bool = True, stop_retry_s: float = 0.2,
+                 hold_open_s: float = 5.0, fresh_s: float = 0.6, check_power: bool = True):
         self.mock = mock
+        self.stop_retry_s, self.hold_open_s, self.fresh_s = stop_retry_s, hold_open_s, fresh_s
+        self.stalled = False                         # no reply: disarmed, port kept open, STOPs resent
+        self.stall_t: Optional[float] = None
+        self.n_stalls = self.n_recovered = self.n_refused = 0
+        self.power_issues: List[str] = []
         self.port = port
         self.car_name = car_name
         self.heartbeat_s, self.timeout_s, self.reconnect_s = heartbeat_s, timeout_s, reconnect_s
@@ -230,9 +291,18 @@ class CarLink:
             self._event("connect", "mock" + ("" if mock_echo else " (no echo)"))
             self._speed_setup()
         else:
+            if check_power:
+                threading.Thread(target=self._check_power, daemon=True).start()
             self._initial_connect()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+
+    def _check_power(self):
+        self.power_issues = power_warnings()
+        for w in self.power_issues:
+            self._event("power_warning", w)
+            self._say(f"[CAR] WARNING: {w} - this can drop the car's link. "
+                      "Fix (once, as administrator): final\\bt_power_fix.ps1", red=True)
 
     # ------------------------------------------------------------- logging
     def _say(self, msg: str, red: bool = False):
@@ -418,19 +488,27 @@ class CarLink:
 
     # ------------------------------------------------------------- serial I/O
     def _write(self, cmd: str) -> bool:
+        soft = False                                  # write timeout: the link stalls, the port is fine
         with self.io:
             if not self.connected:
                 return False
             try:
                 if self.mock:
+                    if self.mock_fault == "silent" and self.stalled and time.time() >= self.mock_down_until:
+                        self.mock_fault = None        # mock: the stall clears by itself
                     if self.mock_fault == "write":
                         raise IOError("mock write failure")
+                    if self.mock_fault == "timeout":
+                        raise TimeoutError("mock write timeout")
                     self.tx_log.append((time.time(), cmd))
                 else:
                     self.ser.write(cmd.encode("ascii"))
                     self.ser.flush()
             except Exception as e:
                 err = e
+                soft = isinstance(e, TimeoutError) or (serial is not None and
+                                                       isinstance(e, serial.SerialTimeoutException))
+                self.last_tx = time.time()            # a timed-out write still paces the retries
             else:
                 err = None
                 now = time.time()
@@ -442,7 +520,10 @@ class CarLink:
                 if self.mock and self.mock_fault != "silent" and self.mock_echo:
                     self.last_rx, self.pending_since = now, None
         if err is not None:
-            self._lost(f"write error: {err}")
+            if soft:
+                self._stall(f"write timeout: {err}")
+            else:
+                self._lost(f"write error: {err}")
             return False
         if cmd in self.speed_sent:
             self.speed_sent[cmd] += 1
@@ -469,10 +550,63 @@ class CarLink:
         if err is not None:
             self._lost(f"read error: {err}")
 
+    def _stall(self, reason: str):
+        """No reply: disarm now (on_lost), but keep the port open and keep sending STOP."""
+        with self.io:
+            if not self.connected or self.stalled:
+                return
+            self.stalled, self.stall_t = True, time.time()
+            self.lost_t, self.lost_reason = self.stall_t, reason
+            self.n_stalls += 1
+            self.attempts = 0
+            self.last_command = "0"
+        self._event("lost", f"stalled: {reason} (port kept open, resending STOP)")
+        self._say(f"[CAR] NO REPLY at {time.strftime('%H:%M:%S')}: {reason} - resending STOP; "
+                  "TURN THE CAR OFF if it is moving", red=True)
+        for cb in list(self.on_lost):
+            try:
+                cb(reason)
+            except Exception:
+                pass
+
+    def _recover(self):
+        """The car answered again during a stall: same as a reconnect, without reopening the port."""
+        with self.io:
+            if not self.stalled:
+                return
+            self.stalled = False
+            self._reconnecting = True
+            self.pending_since = None
+        self.n_recovered += 1
+        self._event("recovered", f"{self.port}: reply after {time.time() - (self.stall_t or time.time()):.1f} s "
+                    "of silence, port not reopened")
+        self._after_reconnect("recovered")
+
+    def _after_reconnect(self, how: str):
+        """Three STOPs, turning-speed setup, callbacks; the program stays DISARMED."""
+        self.manual_needed = False
+        for _ in range(3):
+            self._write("0")
+            time.sleep(0.05)
+        self.last_command = "0"
+        self._speed_setup()
+        self.reconnected_t = time.time()
+        self._event("reconnected", f"{self.port} ({how}) after {self.attempts} rounds, "
+                    f"{self.reconnected_t - (self.lost_t or self.reconnected_t):.1f} s")
+        self._say(f"[CAR] reconnected {self.port} - still DISARMED, arm again to drive")
+        for cb in list(self.on_reconnect):
+            try:
+                cb((self.port or "") + (f" ({self.setup_note})" if self.setup_note else ""))
+            except Exception:
+                pass
+        self._reconnecting = False
+
     def _lost(self, reason: str):
         with self.io:
             if not self.connected:
                 return
+            notified = self.stalled                   # on_lost already ran when the stall began
+            self.stalled = False
             self.connected = False
             self.lost_t, self.lost_reason = time.time(), reason
             self.attempts = self.failed_rounds = 0
@@ -487,6 +621,8 @@ class CarLink:
         self._event("lost", reason)
         self._say(f"[CAR] LINK LOST at {time.strftime('%H:%M:%S')}: {reason} - TURN THE CAR OFF if it is moving",
                   red=True)
+        if notified:
+            return
         for cb in list(self.on_lost):
             try:
                 cb(reason)
@@ -502,17 +638,28 @@ class CarLink:
             if now >= next_status:                    # one status row per second in the link log
                 next_status = now + 1.0
                 s = self.since_reply()
-                self._event("status", ("up" if self.connected else "DOWN") + f" last_cmd={self.last_command}"
+                self._event("status", ("STALLED" if self.stalled else "up" if self.connected else "DOWN") + f" last_cmd={self.last_command}"
                             + (f" attempts={self.attempts}" if not self.connected else "")
                             + ("" if s is None else f" since_reply={s:.1f}"))
-            if self.connected:
+            if self.connected and self.stalled:
+                self._read()
+                if self.stalled and self.last_rx > (self.stall_t or 0):
+                    self._recover()
+                elif self.stalled and now - (self.stall_t or now) > self.hold_open_s:
+                    self._lost(f"no reply for {self.timeout_s + self.hold_open_s:g} s (STOP resent "
+                               f"every {self.stop_retry_s:g} s), reopening the port")
+                elif self.stalled and now - self.last_tx >= self.stop_retry_s:
+                    self._write("0")
+            elif self.connected:
                 self._read()
                 idle = self.last_command in (None, "0")
-                if idle and now - self.last_tx >= self.heartbeat_s:
+                waiting = self.pending_since is not None and self.echo_seen   # a STOP not yet echoed
+                gap = self.stop_retry_s if waiting else self.heartbeat_s
+                if idle and now - self.last_tx >= gap:
                     self._write("0")
                 if self.echo_seen and self.pending_since is not None and \
                         time.time() - self.pending_since > self.timeout_s:
-                    self._lost(f"no reply for {self.timeout_s:g} s")
+                    self._stall(f"no reply for {self.timeout_s:g} s")
             elif self.ever_connected or not self.mock:
                 if self.lost_t is not None:           # Windows needs a moment to let go of the old link
                     next_try = max(next_try, self.lost_t + self.reopen_delay_s)
@@ -540,21 +687,7 @@ class CarLink:
                                 self._say(f"[CAR] please reconnect {self.car_name or 'the car'} in Windows "
                                           "Bluetooth settings (the program keeps trying)", red=True)
                     if ok:
-                        self.manual_needed = False
-                        for _ in range(3):
-                            self._write("0")
-                            time.sleep(0.05)
-                        self.last_command = "0"
-                        self._speed_setup()
-                        self.reconnected_t = time.time()
-                        self._event("reconnected", f"{self.port} after {self.attempts} rounds, "
-                                    f"{self.reconnected_t - (self.lost_t or self.reconnected_t):.1f} s")
-                        self._say(f"[CAR] reconnected {self.port} - still DISARMED, arm again to drive")
-                        for cb in list(self.on_reconnect):
-                            try:
-                                cb((self.port or "") + (f" ({self.setup_note})" if self.setup_note else ""))
-                            except Exception:
-                                pass
+                        self._after_reconnect("reopened")
                     self._reconnecting = False
                     next_try = time.time() + self.reconnect_s
             time.sleep(0.05)
@@ -563,11 +696,28 @@ class CarLink:
     def usable(self) -> bool:
         """Connected, not in the middle of a reconnect / speed setup, and the car has answered (or
         allow_no_echo): the programs may arm only then."""
-        return self.connected and not self._reconnecting and (self.echo_seen or self.allow_no_echo)
+        return self.connected and not self.stalled and not self._reconnecting and \
+            (self.echo_seen or self.allow_no_echo)
+
+    def can_move(self) -> bool:
+        """A move may start: usable, and (if the car echoes) it answered within fresh_s."""
+        if not self.usable:
+            return False
+        if not self.echo_seen:
+            return True                               # allow_no_echo: nothing to judge by
+        s = self.since_reply()
+        return s is not None and s <= self.fresh_s
 
     # ------------------------------------------------------------- CarController API
     def send_command(self, cmd: str, force: bool = False) -> bool:
-        """Same contract as core.CarController.send_command (force: resend an identical command)."""
+        """Same contract as core.CarController.send_command (force: resend an identical command).
+        A move ('1' / '2' / '3' / '4') is refused (False, nothing sent) unless can_move()."""
+        if cmd in MOVE_CMDS and not self.can_move():
+            self.n_refused += 1
+            s = self.since_reply()
+            self._event("move_refused", f"'{cmd}': " + ("stalled" if self.stalled else
+                        "not usable" if not self.usable else f"last reply {s:.2f} s ago"))
+            return False
         if not force and cmd == self.last_command and self.connected:
             return True
         self.last_command = cmd
@@ -619,6 +769,8 @@ class CarLink:
     def status(self) -> Tuple[str, str]:
         """(level, text) for the screen: level ok / info / warn / noecho / lost / manual."""
         now = time.time()
+        if self.connected and self.stalled:
+            return "lost", "車子沒有回應，正在重送停止！請關車子電源  (NO REPLY - RESENDING STOP, TURN THE CAR OFF)"
         if not self.connected:
             if self.manual_needed:
                 return "manual", f"請到 Windows 藍牙設定重新連線 {self.car_name or '車子'}  (RECONNECT IN WINDOWS SETTINGS)"
@@ -637,15 +789,19 @@ class CarLink:
         """(level, text) for the always-on status line: last reply age, reconnect attempts, last error."""
         s = self.since_reply()
         age = "從未回應" if s is None else f"{s:4.1f} 秒前"
+        if self.connected and self.stalled:
+            left = self.hold_open_s - (time.time() - (self.stall_t or time.time()))
+            return "lost", f"車子最後回應 {age}  重送停止中，{max(0.0, left):.0f} 秒後重開連線  ({self.port})"
         if not self.connected:
             extra = f"  重連第 {self.attempts} 輪" + (f"  錯誤：{self.last_error[:60]}" if self.last_error else "")
             if self.bt_resets:
                 extra += f"  藍牙重設 {'成功' if self.bt_resets[-1][1] else '失敗'}"
             return "lost", f"車子最後回應 {age}{extra}"
-        return ("warn" if s is None or s > 1.0 else "ok"), f"車子最後回應 {age}  ({self.port})"
+        return ("warn" if s is None or s > self.fresh_s else "ok"), f"車子最後回應 {age}  ({self.port})"
 
     def mock_fail(self, kind: str = "write", down_s: float = 4.0):
-        """Mock only: break the link ('write' = next write raises, 'silent' = no echo); reconnect after down_s."""
+        """Mock only: break the link ('write' = next write raises, 'timeout' = writes time out, 'silent' = no
+        echo); the link comes back after down_s (a 'silent' stall shorter than hold_open_s without a reopen)."""
         if not self.mock:
             return
         with self.io:

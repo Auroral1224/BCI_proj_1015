@@ -1,22 +1,26 @@
 """
 Headless acceptance test of the hybrid controls (mock EEG + mock car, no window).
 
-Per round: 5 clenches, 5 double blinks, 5 triple blinks, 30 s of natural single
-blinks (and with --talk, 30 s of small talking/swallowing EMG bursts).
+Per round: 5 clenches, 5 double blinks, 5 long blinks (eyes shut 1 s), 30 s of natural
+single blinks (and with --talk, 30 s of small talking/swallowing EMG bursts).
 
   python -m final.hybrid_autotest --profile mockhybrid --rounds 3
   python -m final.hybrid_autotest --profile mockbase3 --turns ssvep      # mode B
 
 Pass criteria (exit code 0 only if all hold, every round):
   clench 5 -> forward 5, nothing else | blink2 5 -> left >= 4, wrong <= 1
-  blink3 5 -> right >= 4, wrong <= 1   | natural blinks 30 s (and talk 30 s) -> 0 steps
-  blink3 x3 back to back (0.3 s pause) -> exactly 3 right; blink2 x3 with peaks combo_gap_s + 0.15 s
-  apart -> exactly 3 left (closer doubles merge: only the largest combo is sent without waiting)
+  long blink 5 -> right >= 4, wrong <= 1 | natural blinks 30 s (and talk 30 s) -> 0 steps
+  blink2 x3 back to back (0.3 s pause) -> exactly 3 left (the largest combo is sent at once);
+  long blink x3 (0.5 s open between) -> exactly 3 right; long blinks 0.5 s -> nothing;
+  blink x3 -> one left + "too many" (12/15: the long blink replaced blink x3)
 Pause gesture (profiles with pause_hold_s > 0): hold a clench 2 s -> PAUSED, no step; a clench
 while paused -> no step; hold again -> ARMED, no step; the next clench steps again.
 Clench combos (profile turns_by "clench", the default since 12/11): clench x1 / x2 / x3, 5 each
 -> forward / left (>= 4, wrong <= 1) / right (>= 4, wrong <= 1); 3 combos back to back -> exactly 3;
 4 clenches -> one right + "too many" (combos must be > clench_combo_gap_s apart); single blinks 30 s and talk/swallow EMG 30 s -> 0 steps.
+Mixed (turns_by "mixed", 12/15): clench x1 5 -> forward; clench x2 / blink x2 / eyes shut 2-3 s
+(alpha) 5 each -> right / left / forward (>= 4, wrong <= 1); 3 back to back -> exactly 3; clench x3
+-> one right + "too many"; eyes shut 0.5 s, single blinks 30 s, talk EMG 30 s -> 0 steps.
 Mode B (--turns ssvep): clench 5 -> forward 5; gaze left / right 10 s -> >= 3 correct,
 <= 1 wrong after the first window; centre 30 s -> <= 1 step.
 Latency = from the end of the clench / last blink to the command (mean, max).
@@ -35,7 +39,7 @@ from core import CarController  # noqa: E402
 from final.car_driver import StepDriver  # noqa: E402
 from final.config import LOG_DIR, load_profile  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
-from final.hybrid import HybridController, max_combo, turns_by  # noqa: E402
+from final.hybrid import HybridController, active_actions, max_combo, turns_by  # noqa: E402
 
 
 def main():
@@ -43,7 +47,7 @@ def main():
     p.add_argument("--profile", default="mockhybrid")
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--turns", choices=("blink", "ssvep"), default="blink")
-    p.add_argument("--turns-by", choices=("clench", "blink"), default=None,
+    p.add_argument("--turns-by", choices=("clench", "blink", "mixed"), default=None,
                    help="Override the profile's hybrid.turns_by (default: the profile's, normally clench)")
     p.add_argument("--talk", action="store_true",
                    help="Add 30 s of small EMG bursts (talking / swallowing); always on with turns_by clench")
@@ -56,7 +60,8 @@ def main():
     if args.turns_by:
         hp["turns_by"] = args.turns_by
     by = "ssvep" if args.turns == "ssvep" else turns_by(hp)
-    print(f"[INFO] turns by {by}")
+    acts = active_actions(hp, args.turns)
+    print(f"[INFO] turns by {by}: {acts}")
     src = EEGSource(mock=True).start()
     car = CarController(mock=True)
     car.send_command = lambda c, force=False: True
@@ -120,7 +125,22 @@ def main():
         time.sleep(max(0.0, (e - src.n_total) / fs) + 3.0)
         seg = executed_between(s0, src.n_total)
         cnt = collections.Counter(h["label"] for h in seg)
-        label = hp["actions"].get(f"blink{k}", "")
+        label = acts.get(f"blink{k}", "")
+        return cnt[label], len(seg) - cnt[label], dict(cnt)
+
+    def long_burst(dur_s, groups, open_s):
+        """`groups` long blinks of dur_s, eyes open open_s in between."""
+        wait_idle()
+        time.sleep(1.0)
+        s0 = src.n_total
+        lead = 0.05
+        for _ in range(groups):
+            _, e = src.mock_long_blink(dur_s, lead_s=lead)
+            lead = (e - src.n_total) / fs + open_s
+        time.sleep(max(0.0, (e - src.n_total) / fs) + 3.0)
+        seg = executed_between(s0, src.n_total)
+        cnt = collections.Counter(h["label"] for h in seg)
+        label = hp["actions"].get("blink_long", "")
         return cnt[label], len(seg) - cnt[label], dict(cnt)
 
     def all_between(s0, s1):
@@ -180,7 +200,7 @@ def main():
         for r in range(1, args.rounds + 1):
             print(f"=== round {r} ===")
             label = hp["actions"].get("clench", "forward")
-            fire1 = (lambda: src.mock_clenches(1)) if by == "clench" else clench
+            fire1 = (lambda: src.mock_clenches(1)) if by in ("clench", "mixed") else clench
             hits, wrong, cnt = event_block("clench", label, fire1)
             ok = hits == 5 and wrong == 0
             print(f"  clench  x5 -> {label}: {hits} correct, {wrong} wrong {cnt}  {'PASS' if ok else 'FAIL'}")
@@ -190,7 +210,41 @@ def main():
                 ok, text = pause_block(hold)
                 print(f"  pause gesture (hold {hold + 0.5:g} s): {text}  {'PASS' if ok else 'FAIL'}")
                 passed &= ok
-            if by == "clench":
+            if by == "mixed":
+                fires = (("clench2", lambda: src.mock_clenches(2)), ("blink2", lambda: src.mock_blinks(2)),
+                         ("alpha", lambda: src.mock_eyes_shut(rnd_.uniform(2.0, 3.0))))
+                for name, fire in fires:
+                    label = acts.get(name, "")
+                    hits, wrong, cnt = event_block(name, label, fire, gap=(3.0, 3.8))
+                    ok = hits >= 4 and wrong <= 1
+                    print(f"  {name:>7} x5 -> {label}: {hits} correct, {wrong} wrong {cnt}  {'PASS' if ok else 'FAIL'}")
+                    passed &= ok
+                gap = float(hp.get("clench_combo_gap_s", 0.8))
+                right = acts.get("clench2", "right")
+                cnt, evs = clench_burst(2, 3, gap + 0.4)
+                ok = cnt[right] == 3 and sum(cnt.values()) == 3
+                print(f"  clench2 x3 back to back ({gap + 0.4:.2f} s pause) -> {right}: {dict(cnt)}  "
+                      f"{'PASS' if ok else 'FAIL'}")
+                passed &= ok
+                cnt, evs = clench_burst(3, 1, 0.0)
+                ok = cnt == collections.Counter({right: 1}) and evs["clench_extra"] >= 1
+                print(f"  clench x3 -> one {right} + 'too many': {dict(cnt)} events {dict(evs)}  "
+                      f"{'PASS' if ok else 'FAIL'}")
+                passed &= ok
+                good, wrong, cnt = burst_block(2, 3, 0.3)
+                ok = good == 3 and wrong == 0
+                print(f"  blink2  x3 back to back (0.30 s pause) -> {acts.get('blink2')}: {good} correct, "
+                      f"{wrong} wrong {cnt}  {'PASS' if ok else 'FAIL'}")
+                passed &= ok
+                n, bad, cnt = quiet_block(15.0, lambda: src.mock_long_blink(0.5), (2.5, 3.5))
+                ok = bad == 0
+                print(f"  eyes shut 0.5 s, no alpha ({n}): {bad} unwanted {cnt}  {'PASS' if ok else 'FAIL'}")
+                passed &= ok
+                n, bad, cnt = quiet_block(30.0, lambda: src.mock_blinks(1), (3.0, 4.5))
+                ok = bad == 0
+                print(f"  natural single blinks 30s ({n} blinks): {bad} unwanted {cnt}  {'PASS' if ok else 'FAIL'}")
+                passed &= ok
+            elif by == "clench":
                 for k in (2, 3):
                     label = hp["actions"].get(f"clench{k}", "")
                     hits, wrong, cnt = event_block(f"clench{k}", label, lambda k=k: src.mock_clenches(k))
@@ -217,13 +271,43 @@ def main():
                 print(f"  natural single blinks 30s ({n} blinks, ignored): {bad} unwanted {cnt}  {'PASS' if ok else 'FAIL'}")
                 passed &= ok
             elif args.turns == "blink":
-                for k in (2, 3):
-                    label = hp["actions"].get(f"blink{k}", "")
-                    hits, wrong, cnt = event_block(f"blink{k}", label, lambda k=k: src.mock_blinks(k), gap=(3.0, 3.8))
+                long_lb = hp["actions"].get("blink_long", "")
+                fires = [("blink2", lambda: src.mock_blinks(2))]
+                if long_lb:
+                    fires.append(("blink_long", lambda: src.mock_long_blink(rnd_.uniform(0.95, 1.4))))
+                else:
+                    fires.append(("blink3", lambda: src.mock_blinks(3)))
+                for name, fire in fires:
+                    label = hp["actions"].get(name, "")
+                    hits, wrong, cnt = event_block(name, label, fire, gap=(3.0, 3.8))
                     ok = hits >= 4 and wrong <= 1
-                    print(f"  blink{k}  x5 -> {label}: {hits} correct, {wrong} wrong {cnt}  {'PASS' if ok else 'FAIL'}")
+                    print(f"  {name:>10} x5 -> {label}: {hits} correct, {wrong} wrong {cnt}  {'PASS' if ok else 'FAIL'}")
                     passed &= ok
-                for k in (3, 2):
+                if long_lb:
+                    good, wrong, cnt = long_burst(1.0, 3, 0.5)
+                    ok = good == 3 and wrong == 0
+                    print(f"  blink_long x3 back to back (0.50 s open) -> {long_lb}: {good} correct, {wrong} wrong "
+                          f"{cnt}  {'PASS' if ok else 'FAIL'}")
+                    passed &= ok
+                    n, bad, cnt = quiet_block(15.0, lambda: src.mock_long_blink(0.45), (2.5, 3.5))
+                    ok = bad == 0
+                    print(f"  short eye closures 0.45 s ({n}): {bad} unwanted {cnt}  {'PASS' if ok else 'FAIL'}")
+                    passed &= ok
+                    wait_idle()
+                    time.sleep(1.0)
+                    s0 = src.n_total
+                    _, e = src.mock_blinks(3)
+                    time.sleep(max(0.0, (e - src.n_total) / fs) + 3.0)
+                    with ctrl.lock:
+                        seg = [h for h in ctrl.history if s0 <= h["end"] < src.n_total]
+                    ex = collections.Counter(h["label"] for h in seg if h["executed"])
+                    evs = collections.Counter(h["event"] for h in seg)
+                    left = hp["actions"].get("blink2", "left")
+                    ok = ex == collections.Counter({left: 1}) and evs["blink_extra"] >= 1
+                    print(f"  blink x3 -> one {left} + 'too many': {dict(ex)} events {dict(evs)}  "
+                          f"{'PASS' if ok else 'FAIL'}")
+                    passed &= ok
+                for k in sorted({max_combo(hp), 2}, reverse=True):
                     label = hp["actions"].get(f"blink{k}", "")
                     # the largest combo is sent at its last blink, so any pause works; smaller combos can only
                     # be told apart by time: peaks must be > combo_gap_s apart (pause = gap - 0.4 s + 0.15 s margin)
@@ -250,7 +334,7 @@ def main():
                 ok = len(bad) <= 1
                 print(f"  centre 30s: {len(bad)} unwanted  {'PASS' if ok else 'FAIL'}")
                 passed &= ok
-            if args.talk or by == "clench":
+            if args.talk or by in ("clench", "mixed"):
                 n, bad, cnt = quiet_block(30.0, lambda: src.mock_clench(dur_s=rnd_.uniform(0.1, 0.25),
                                                                        uv=rnd_.uniform(3.0, 6.0)), (0.4, 1.5))
                 ok = bad == 0

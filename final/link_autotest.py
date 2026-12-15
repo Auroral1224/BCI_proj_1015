@@ -25,6 +25,13 @@ Checks (exit code 0 only if all pass):
                          with allow_no_echo usable, status 'warn'
  11 link log            : carlink CSV has connect / lost / reopen_try / reopen_fail / bt_reset /
                          manual_needed / reconnected / status rows
+ 12 STOP resend         : an unanswered STOP '0' goes out again every stop_retry_s (not every heartbeat)
+ 13 stall, no reopen    : no reply -> stalled at once (disarmed, red banner, moves refused) but the port
+                         stays open; the car answers again -> recovered without a reopen, 3 STOPs,
+                         still DISARMED; a longer silence -> port closed after hold_open_s
+ 14 stale link         : no reply for > fresh_s -> a step is refused (nothing sent, refused counted,
+                         controller says "car not answering"); a fresh reply -> steps run again
+ 15 write timeout       : a timed-out write stalls the link (port kept open) instead of closing it
 """
 
 import argparse
@@ -125,7 +132,7 @@ def reconnect_checks(prof, check):
     """Scenarios 8-11 (task 16): Bluetooth reset, manual reconnect, no echo, link log."""
     stamp = time.strftime('%Y%m%d_%H%M%S')
     kw = dict(mock=True, heartbeat_s=0.2, timeout_s=0.6, reconnect_s=0.2, reopen_delay_s=0.2,
-              bt_reset_after=3, verbose=False)
+              bt_reset_after=3, verbose=False, hold_open_s=0.5)
     logs = []
 
     # 8 reopen fails 3 rounds -> bt_reset (mock ok) -> back
@@ -221,6 +228,132 @@ def reconnect_checks(prof, check):
           f"missing 8:{sorted(miss8)} 9:{sorted(miss9)}  ({log8.name})")
 
 
+def runaway_checks(prof, check):
+    """Scenarios 12-16 (12/15): STOP resend, stall without reopen, stale-link refusal, write timeout,
+    default timings."""
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+
+    # 12 STOP resend on an unanswered STOP
+    car = CarLink(mock=True, heartbeat_s=0.5, timeout_s=1.0, hold_open_s=5.0, verbose=False)
+    try:
+        time.sleep(0.6)
+        car.mock_fail("silent", down_s=1.6)
+        n0, t0 = len(car.tx_log), time.time()
+        time.sleep(1.4)
+        stops = [t for t, c in car.tx_log[n0:] if c == "0"]
+        gaps = [b - a for a, b in zip(stops, stops[1:])]
+        check("12 STOP resend", len(stops) >= 5 and max(gaps, default=9) <= 0.35,
+              f"{len(stops)} x '0' in {time.time() - t0:.1f} s, max gap {max(gaps, default=0):.2f} s "
+              f"(heartbeat {car.heartbeat_s:g} s, retry {car.stop_retry_s:g} s)")
+    finally:
+        car.close()
+
+    # 13 stall that clears by itself: no reopen
+    log13 = LOG_DIR / f"carlink_autotest13_{stamp}.csv"
+    car = CarLink(mock=True, heartbeat_s=0.3, timeout_s=0.8, hold_open_s=5.0, verbose=False, log_path=log13)
+    drv = StepDriver(car, prof["step_s"], prof["settle_s"])
+    ctrl = HybridController(FakeSource(), prof, drv, LOG_DIR / f"link_autotest_stall_{stamp}.csv")
+    ctrl.can_arm = lambda: car.usable
+    car.on_lost.append(ctrl.link_lost)
+    car.on_reconnect.append(ctrl.link_back)
+    try:
+        time.sleep(0.4)
+        check("13 arm", ctrl.set_armed(True))
+        t_fail = time.time()
+        car.mock_fail("silent", down_s=2.5)
+        dt = wait_for(lambda: car.stalled, 2.5)
+        lvl, _ = car.status()
+        check("13 stalled", dt >= 0 and car.connected and not ctrl.armed and lvl == "lost" and not car.usable,
+              f"stalled {time.time() - t_fail:.2f} s after the fault, connected={car.connected} "
+              f"armed={ctrl.armed} status={lvl}")
+        n0 = len(car.tx_log)
+        refused = car.send_command("1", force=True) is False and not ctrl.set_armed(True)
+        check("13 no move while stalled", refused and "1" not in [c for _, c in car.tx_log[n0:]])
+        closed = []
+        t_end = time.time() + 4.0
+        while time.time() < t_end and not (car.reconnected_t or 0) > t_fail:
+            closed.append(not car.connected)
+            time.sleep(0.02)
+        kinds = [k for _, k, _ in car.events]
+        check("13 recovered, no reopen", (car.reconnected_t or 0) > t_fail and not any(closed)
+              and "recovered" in kinds and "reopen_try" not in kinds and car.usable and not ctrl.armed,
+              f"back {(car.reconnected_t or 0) - t_fail:.1f} s after the fault (mock down 2.5 s), "
+              f"port closed={any(closed)}, armed={ctrl.armed}")
+        # a silence longer than hold_open_s closes and reopens the port as before
+        car.hold_open_s = 0.5
+        t_fail = time.time()
+        car.mock_fail("silent", down_s=1.5)
+        dt = wait_for(lambda: not car.connected, 3.0)
+        dt2 = wait_for(lambda: (car.reconnected_t or 0) > t_fail, 5.0)
+        check("13 long silence: reopen", dt >= 0 and dt2 >= 0,
+              f"port closed {dt:.1f} s, back {time.time() - t_fail:.1f} s after the fault")
+    finally:
+        ctrl.close()
+        car.close()
+
+    # 14 stale link: no reply for longer than fresh_s -> no step
+    car = CarLink(mock=True, heartbeat_s=30.0, timeout_s=5.0, fresh_s=0.5, verbose=False)
+    step_s = {"forward": 0.05, "left": 0.05, "right": 0.05}
+    drv = StepDriver(car, step_s, settle_s=0.0)
+    ctrl = HybridController(FakeSource(), {**prof, "step_s": step_s}, drv,
+                            LOG_DIR / f"link_autotest_stale_{stamp}.csv")
+    ctrl.can_arm = lambda: car.usable
+    try:
+        car.stop()
+        check("14 fresh: step runs", ctrl.set_armed(True) and drv.execute("forward"))
+        wait_for(lambda: not drv.busy, 1.0)
+        time.sleep(0.7)                                        # no heartbeat: the last reply gets old
+        n0 = len(car.tx_log)
+        ex = drv.execute("forward")
+        _, ex2 = ctrl.act("clench", 0)
+        time.sleep(0.1)
+        sent = [c for _, c in car.tx_log[n0:]]
+        check("14 stale: refused", not ex and not ex2 and "1" not in sent and drv.n_refused == 2
+              and "car not answering" in ctrl.last_event,
+              f"since reply {car.since_reply():.2f} s > fresh {car.fresh_s:g} s, sent {sent}, "
+              f"refused {drv.n_refused}, event {ctrl.last_event!r}")
+        car.stop()                                             # the car answers -> fresh again
+        ok = drv.execute("forward")
+        wait_for(lambda: not drv.busy, 1.0)
+        check("14 fresh again", ok and "1" in [c for _, c in car.tx_log[n0:]])
+    finally:
+        ctrl.close()
+        car.close()
+
+    # 15 write timeout -> stall (port kept open), then the usual reopen once it persists
+    car = CarLink(mock=True, heartbeat_s=0.3, timeout_s=1.0, hold_open_s=0.6, reconnect_s=0.2,
+                  reopen_delay_s=0.2, verbose=False)
+    try:
+        time.sleep(0.3)
+        t_fail = time.time()
+        car.mock_fail("timeout", down_s=0.5)
+        car.send_command("0", force=True)
+        check("15 timeout -> stalled", car.stalled and car.connected and not car.usable,
+              f"stalled={car.stalled} connected={car.connected}")
+        dt = wait_for(lambda: (car.reconnected_t or 0) > t_fail, 4.0)
+        check("15 then reopen", dt >= 0 and car.usable, f"back after {dt:.1f} s")
+    finally:
+        car.close()
+
+    # 16 default timings (what hybrid_car uses): a silent car is caught within heartbeat + timeout
+    car = CarLink(mock=True, verbose=False)
+    try:
+        time.sleep(0.6)
+        t_fail = time.time()
+        car.mock_fail("silent", down_s=1.5)
+        dt = wait_for(lambda: car.stalled, 3.0)
+        limit = car.heartbeat_s + car.timeout_s + 0.2
+        check("16 default: quick stall", 0 <= dt <= limit,
+              f"stalled {dt:.2f} s after the car went silent (limit {limit:.2f} s; heartbeat "
+              f"{car.heartbeat_s:g} s, timeout {car.timeout_s:g} s)")
+        refused = not car.can_move() and car.send_command("1") is False
+        dt2 = wait_for(lambda: not car.stalled and car.usable, 3.0)
+        check("16 default: moves refused, then recovered", refused and dt2 >= 0 and car.port == "MOCK",
+              f"recovered {time.time() - t_fail:.1f} s after the fault")
+    finally:
+        car.close()
+
+
 def main():
     p = argparse.ArgumentParser(description="Car-link watchdog test (mock car)")
     p.add_argument("--profile", default="mockhybrid")
@@ -274,7 +407,7 @@ def main():
         shot("ok")
         t_fail = time.time()
         car.mock_fail("silent", down_s=2.0)
-        dt = wait_for(lambda: not car.connected, 3.0)
+        dt = wait_for(lambda: not car.usable, 3.0)                   # stalled: port open, not usable
         lvl, _ = car.status()
         check("3 silent -> lost", 0 <= dt <= car.timeout_s + 1.0, f"lost after {dt:.2f} s ({car.lost_reason})")
         check("3 disarmed + queue", not ctrl.armed and not ctrl.pending and ctrl.car_event.startswith("lost"),
@@ -319,6 +452,7 @@ def main():
 
     speed_checks(prof, check)
     reconnect_checks(prof, check)
+    runaway_checks(prof, check)
 
     if args.screenshot and shots:
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")

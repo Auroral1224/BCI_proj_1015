@@ -9,7 +9,8 @@ are sent (the step timing - busy, settle, refractory - is the same as driving).
   SSVEP : look at LEFT / FORWARD / RIGHT (red frame) x N, 8 s each, random order;
           look at the centre + 30 s x 2; eyes closed 10 s (beep = open).
   hybrid: clench once / twice / three times x N (profile turns_by "clench", default) or
-          clench / blink twice / blink three times (turns_by "blink"), 5 s each; relax 30 s;
+          clench / blink twice / long blink (turns_by "blink"; blink three times if the profile
+          still maps "blink3" only), 5 s each; relax 30 s;
           read numbers aloud 15 s; swallow 3 times; turn the head 10 s.
           (--turns ssvep: clench, look LEFT, look RIGHT.)
   2 s pause between prompts; SPACE starts, ESC aborts (what was done is scored and saved).
@@ -62,6 +63,8 @@ PROMPT = {"left": "Look at LEFT", "forward": "Look at FORWARD", "right": "Look a
           "idle": "Look at the centre +", "eyes_closed": "CLOSE your eyes - open them at the beep",
           "eyes_open": "Eyes open, look at the centre +", "pause": "Rest - look at the centre +",
           "clench": "CLENCH your jaw once", "blink2": "Blink TWICE", "blink3": "Blink THREE times",
+          "blink_long": "CLOSE your eyes for 1 second, then open",
+          "alpha": "CLOSE your eyes, relax - open at the beep",
           "clench2": "CLENCH TWICE (short, quick)", "clench3": "CLENCH THREE times (short, quick)",
           "look_left": "Look at LEFT", "look_right": "Look at RIGHT",
           "relax": "Relax, look at the centre, blink naturally", "talk": "Read aloud: " + NUMBERS,
@@ -72,10 +75,10 @@ TITLE_ZH = {"idle": "中央", "eyes_closed": "閉眼", "relax": "放鬆", "talk"
 
 
 # ------------------------------------------------------------------- plan
-COMMANDS = ("clench", "clench2", "clench3", "blink2", "blink3")
+COMMANDS = ("clench", "clench2", "clench3", "blink2", "blink3", "blink_long", "alpha")
 
 
-def build_plan(mode, labels, reps, trial_s, pause_s, turns="blink", seed=None, by="blink"):
+def build_plan(mode, labels, reps, trial_s, pause_s, turns="blink", seed=None, by="blink", second="blink_long"):
     """[(kind, seconds)]; kinds are PROMPT keys. Pauses between all prompts."""
     rng = random.Random(seed)
     if mode == "ssvep":
@@ -86,7 +89,8 @@ def build_plan(mode, labels, reps, trial_s, pause_s, turns="blink", seed=None, b
             [("idle", QUIET_S["idle"])] + trials[2 * k // 3:] + [("eyes_closed", QUIET_S["eyes_closed"])]
     else:
         kinds = ("clench", "look_left", "look_right") if turns == "ssvep" else \
-            (("clench", "clench2", "clench3") if by == "clench" else ("clench", "blink2", "blink3"))
+            {"clench": ("clench", "clench2", "clench3"),
+             "mixed": ("clench", "clench2", "blink2", "alpha")}.get(by, ("clench", "blink2", second))
         trials = [(kd, trial_s) for kd in kinds for _ in range(reps)]
         rng.shuffle(trials)
         k = len(trials)
@@ -275,6 +279,14 @@ class MockOperator:
             src.mock_clench(dur_s=rng.uniform(0.5, 0.9), uv=rng.uniform(18.0, 30.0), lead_s=rng.uniform(0.5, 1.5))
         elif kind in ("clench2", "clench3"):
             src.mock_clenches(int(kind[-1]), lead_s=rng.uniform(0.5, 1.5))
+        elif kind == "alpha":
+            lead = rng.uniform(0.5, 1.0)
+            src.mock_eyes_shut(rng.uniform(2.5, 3.5), lead_s=lead)
+            self.last_blink = t + lead + 3.5
+        elif kind == "blink_long":
+            lead = rng.uniform(0.5, 1.5)
+            src.mock_long_blink(rng.uniform(1.0, 1.4), lead_s=lead)
+            self.last_blink = t + lead + 1.5
         elif kind in ("blink2", "blink3"):
             lead = rng.uniform(0.5, 1.5)
             src.mock_blinks(int(kind[-1]), lead_s=lead)
@@ -323,7 +335,8 @@ def main():
     freq_of = dict(zip(labels, freqs))
     actions = active_actions(prof["hybrid"], args.turns) if hybrid else {}
     by = "ssvep" if args.turns == "ssvep" else turns_by(prof["hybrid"])
-    plan = build_plan(args.mode, labels, args.reps, trial_s, args.pause_s, args.turns, args.seed, by)
+    second = "blink3" if actions.get("blink3") and not actions.get("blink_long") else "blink_long"
+    plan = build_plan(args.mode, labels, args.reps, trial_s, args.pause_s, args.turns, args.seed, by, second)
     total = sum(d for _, d in plan)
     print(f"[INFO] online check, {args.mode}{' (turns by: ' + by + ')' if hybrid else ''}, profile "
           f"{prof['name']}: {len(plan)} phases, about {total / 60:.1f} min")
@@ -415,6 +428,8 @@ def main():
                                  "expected": expected_label(kind, args.mode, actions)})
                 if kind == "eyes_open" or (hybrid and segments[-1]["expected"]):
                     st.beep()
+                elif phase_i > 0 and plan[phase_i - 1][0] == "alpha":     # eyes closed: the beep says "open"
+                    st.beep(1320.0)
                 if mock:
                     mock.start(kind, t)
             if mock:

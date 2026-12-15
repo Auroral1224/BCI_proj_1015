@@ -3,7 +3,12 @@ Hybrid controls: jaw clench (EMG) combos, optionally blink combos (EOG on Fp1).
 
 Default (profile hybrid.turns_by = "clench", 12/11): clench once = FORWARD, twice =
 LEFT, three times = RIGHT, hold >= pause_hold_s = pause / resume; blinks are ignored.
-turns_by = "blink" keeps the older mapping (clench = FORWARD, blink twice / three times).
+turns_by = "blink": clench = FORWARD, blink twice = LEFT, long blink (eyes shut
+>= long_blink_s) = RIGHT. The triple blink (12/15: missed or merged blinks made it unreliable)
+is replaced by the long blink; a profile can map "blink3" again and set "blink_long" to "".
+turns_by = "mixed" (12/15): clench once OR alpha (eyes closed) = FORWARD, clench twice =
+RIGHT, blink twice = LEFT (mapping: hybrid.mixed_actions). Clench combos and blink combos
+both run; the long-blink check still runs (eye closures are not blinks) but sends nothing.
 
   clench  : the 2nd-largest per-channel RMS in the EMG band (30-200 Hz, 60 Hz
             harmonics notched) over the usable channels - i.e. at least two
@@ -21,6 +26,14 @@ turns_by = "blink" keeps the older mapping (clench = FORWARD, blink twice / thre
             no further blink can still arrive - or at once when it reaches the
             largest mapped count (3) - and reported as "blink<n>" (see BlinkCombo).
             Blinks near EMG activity (a clench smears into Fp1) are ignored.
+  long    : (12/15) LongBlink: the blink channel, smoothed over 0.1 s, stays more than
+            long_blink_uv (default 0.5 x blink_uv) above its level of 1-3 s earlier for
+            long_blink_s (0.8 s) -> "blink_long", sent at once (eyes still shut). A blink is a
+            0.1-0.4 s peak, so the two cannot be confused; blink peaks inside a held closure are
+            not counted, and a long blink cancels the open blink combo.
+  alpha   : (12/15) AlphaDetector: alpha (8-13 Hz) / 4-30 Hz power on O1 / O2 over the newest
+            alpha_win_s (1 s) above alpha_ratio for alpha_hold_s -> "alpha" (once per eye
+            closure: the ratio must fall back for alpha_release_s before the next one).
 
 The same HybridDetector runs online (HybridController) and offline (replay(),
 used by hybrid_calibrate), so calibration measures exactly what the car does.
@@ -36,12 +49,18 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.signal import butter, iirnotch, sosfilt, tf2sos
 
-from starter_car import EDGE_GUARD_S, BlinkDetector   # teammate's detector, imported unchanged
-from final.ssvep import Decider, SSVEPClassifier, baseline_vector
+from starter_car import ARTIFACT_UV, EDGE_GUARD_S, BlinkDetector   # teammate's detector, imported unchanged
+from final.ssvep import Decider, SSVEPClassifier, alpha_ratio, baseline_vector
 
 CLENCH_WIN_S = 1.0      # filter input (long enough for the 60 Hz notch transient to die out)
 CLENCH_RMS_S = 0.1      # RMS over the newest 100 ms
 BLINK_WIN_S = 1.5
+LONG_WIN_S = 3.0        # LongBlink window: rough level = median of its first LONG_BASE_S, then
+LONG_BASE_S = 1.0       # the level = median of LONG_PRE_S ending 0.1 s before the run started
+LONG_PRE_S = 0.5        # (slow drift must not lift the signal over the threshold)
+LONG_SMOOTH_S = 0.1     # moving average (removes EMG / line noise, keeps the eyelid step)
+LONG_RUN_MIN_S = 0.45   # a run above the level this long is an eye closure, never a blink (<= 0.4 s wide)
+LONG_RELEASE_S = 0.3    # below the level this long before the next long blink can count
 
 
 class ClenchDetector:
@@ -117,13 +136,33 @@ class ClenchDetector:
 
 
 def turns_by(hp: dict) -> str:
-    """"clench" (default: clench x2 / x3 turn, blinks ignored) or "blink" (blink combos turn)."""
-    return "blink" if hp.get("turns_by", "clench") == "blink" else "clench"
+    """"clench" (default: clench x2 / x3 turn, blinks ignored), "blink" (blink combos turn) or
+    "mixed" (clench / alpha = forward, clench x2 = right, blink x2 = left)."""
+    by = hp.get("turns_by", "clench")
+    return by if by in ("blink", "mixed") else "clench"
+
+
+def clench_combos(hp: dict) -> bool:
+    """Clenches are counted into combos (clench2, clench3 ...)."""
+    return turns_by(hp) in ("clench", "mixed")
+
+
+def uses_blinks(hp: dict) -> bool:
+    """Blink events are passed on."""
+    return turns_by(hp) in ("blink", "mixed")
+
+
+def mode_actions(hp: dict) -> Dict[str, str]:
+    """The event -> label table of this turns_by (all entries, "" = no action)."""
+    if turns_by(hp) == "mixed":
+        return dict(hp.get("mixed_actions") or {"clench": "forward", "alpha": "forward",
+                                                "clench2": "right", "blink2": "left"})
+    return dict(hp.get("actions", {}))
 
 
 def max_clench_combo(hp: dict) -> int:
     """Largest clench count with an action ("clench3": "right" -> 3); 1 = single clench only."""
-    ns = [int(k[6:]) for k, v in hp.get("actions", {}).items() if v and k.startswith("clench") and k[6:].isdigit()]
+    ns = [int(k[6:]) for k, v in mode_actions(hp).items() if v and k.startswith("clench") and k[6:].isdigit()]
     return max(ns, default=1)
 
 
@@ -190,13 +229,90 @@ class ClenchCombo:
         return done
 
 
+class LongBlink:
+    """Eyes held shut -> "blink_long" (12/15, replaces the triple blink).
+
+    The blink channel (polarity as for blinks), averaged over LONG_SMOOTH_S, is compared with
+    its level just before the eyes closed: the median of the LONG_PRE_S ending 0.1 s before the
+    run above the threshold began (found first against the median of the window's first LONG_BASE_S). Staying more than long_blink_uv above that level for long_blink_s fires once; the
+    level must then drop for LONG_RELEASE_S before the next one counts.
+    For the blink combo: covers(g) = a peak at sample g lies inside an eye closure (a run above
+    the level of >= LONG_RUN_MIN_S: not a blink); pending(g) = g lies in a run that is still going
+    on and shorter than that (wait: a slow blink ends soon, a closure goes on).
+    """
+
+    def __init__(self, fs: int, hp: dict):
+        self.fs = fs
+        self.polarity = hp.get("blink_polarity", 1)
+        self.thr = float(hp.get("long_blink_uv") or 0.5 * hp["blink_uv"])
+        self.n_min = int(float(hp.get("long_blink_s", 0.8)) * fs)
+        self.n_win, self.n_base, self.n_pre = int(LONG_WIN_S * fs), int(LONG_BASE_S * fs), int(LONG_PRE_S * fs)
+        self.n_smooth = max(1, int(LONG_SMOOTH_S * fs))
+        self.n_run_min, self.n_release = int(LONG_RUN_MIN_S * fs), int(LONG_RELEASE_S * fs)
+        self.run: Optional[Tuple[int, int]] = None        # (first, last) sample of the current run above thr
+        self.closures: collections.deque = collections.deque(maxlen=8)   # finished runs >= LONG_RUN_MIN_S
+        self.fired = False
+        self.below_since: Optional[int] = None
+        self.level = 0.0                                  # newest smoothed value above the level (display)
+
+    def covers(self, g: int) -> bool:
+        guard = int(0.1 * self.fs)
+        runs = list(self.closures)
+        if self.run is not None:
+            runs.append(self.run)
+        return any(a - guard <= g <= b + 2 * guard and b - a >= self.n_run_min for a, b in runs)
+
+    def pending(self, g: int) -> bool:
+        return self.run is not None and self.run[0] - int(0.1 * self.fs) <= g and not self.covers(g)
+
+    def update(self, x: np.ndarray, end: int, emg_near: Callable[[int, int], bool]) -> bool:
+        """x: (>= n_win,) raw blink channel (uV), newest sample `end`. True once per long blink."""
+        x = self.polarity * np.asarray(x[-self.n_win:], dtype=np.float64)
+        base = float(np.median(x[:self.n_base]))
+        c = np.cumsum(np.concatenate(([0.0], x - base)))
+        y = (c[self.n_smooth:] - c[:-self.n_smooth]) / self.n_smooth          # newest value = y[-1]
+        if np.max(np.abs(y)) > ARTIFACT_UV:                                   # motion / loose contact
+            self.run, self.fired, self.level = None, True, 0.0
+            return False
+        trailing = lambda a: int(np.argmin(a[::-1])) if not a.all() else a.size   # noqa: E731
+        above = y > self.thr
+        if above[-1]:                                                         # re-level on the 0.5 s before it
+            pre_end = y.size - trailing(above) - int(0.1 * self.fs)
+            if pre_end - self.n_pre >= 0:
+                y = y - float(np.median(y[pre_end - self.n_pre:pre_end]))
+                above = y > self.thr
+        self.level = float(y[-1])
+        if above[-1]:
+            k = trailing(above)
+            self.run = (end - k + 1, end)
+            self.below_since = None
+        else:
+            if self.run is not None:
+                if self.run[1] - self.run[0] >= self.n_run_min:
+                    self.closures.append(self.run)
+                self.run = None
+            if self.below_since is None:
+                self.below_since = end
+            if self.fired and end - self.below_since >= self.n_release:
+                self.fired = False
+            return False
+        a, b = self.run
+        if not self.fired and b - a + 1 >= self.n_min:
+            self.fired = True
+            return not emg_near(a, b)                     # a clench smears into Fp1: not a long blink
+        return False
+
+
 def active_actions(hp: dict, turns: str = "blink") -> Dict[str, str]:
     """Event -> label in use. turns "ssvep" (mode B): only the single clench (SSVEP turns);
-    otherwise turns_by "clench" drops the blink events, turns_by "blink" the clench combos."""
-    acts = {k: v for k, v in hp.get("actions", {}).items() if v}
+    otherwise turns_by "clench" drops the blink events, turns_by "blink" the clench combos,
+    turns_by "mixed" uses mixed_actions as they are."""
+    acts = {k: v for k, v in mode_actions(hp).items() if v}
     combo = lambda k: k.startswith("clench") and k[6:].isdigit()     # noqa: E731  clench2, clench3 ...
     if turns == "ssvep":
         return {k: v for k, v in acts.items() if not k.startswith("blink") and not combo(k)}
+    if turns_by(hp) == "mixed":
+        return acts
     if turns_by(hp) == "clench":
         return {k: v for k, v in acts.items() if not k.startswith("blink")}
     return {k: v for k, v in acts.items() if not combo(k)}
@@ -204,8 +320,52 @@ def active_actions(hp: dict, turns: str = "blink") -> Dict[str, str]:
 
 def max_combo(hp: dict) -> int:
     """Largest blink count that has an action ("blink3": "right" -> 3); 0 = none."""
-    ns = [int(k[5:]) for k, v in hp.get("actions", {}).items() if v and k.startswith("blink") and k[5:].isdigit()]
+    ns = [int(k[5:]) for k, v in mode_actions(hp).items() if v and k.startswith("blink") and k[5:].isdigit()]
     return max(ns, default=0)
+
+
+class AlphaDetector:
+    """Eyes closed -> alpha on O1 / O2 -> "alpha" (12/15, a second FORWARD next to the clench).
+
+    alpha_ratio() (8-13 Hz / 4-30 Hz power, mean over the usable alpha channels) over the newest
+    alpha_win_s. Above hp["alpha_ratio"] for alpha_hold_s -> one event; then it must stay below
+    for alpha_release_s (eyes open again) before the next one counts.
+    """
+
+    def __init__(self, fs: int, ch_names: Sequence[str], hp: dict):
+        self.fs = fs
+        names = list(ch_names)
+        self.rows = [names.index(c) for c in hp.get("alpha_channels", ("O1", "O2")) if c in names]
+        self.n_win = int(float(hp.get("alpha_win_s", 1.0)) * fs)
+        self.thr = float(hp.get("alpha_ratio", 0.6))
+        self.n_hold = int(float(hp.get("alpha_hold_s", 0.3)) * fs)
+        self.n_release = int(float(hp.get("alpha_release_s", 0.5)) * fs)
+        self.ratio = 0.0
+        self.above_since: Optional[int] = None
+        self.below_since: Optional[int] = None
+        self.fired = False
+
+    def update(self, raw: np.ndarray, end: int, valid: np.ndarray) -> bool:
+        """raw: (all channels, >= n_win) uV. True once per eye closure."""
+        rows = [r for r in self.rows if valid[r]]
+        if not rows:
+            self.ratio, self.above_since = 0.0, None
+            return False
+        self.ratio = alpha_ratio(raw[rows, -self.n_win:], self.fs)
+        if self.ratio >= self.thr:
+            self.below_since = None
+            if self.above_since is None:
+                self.above_since = end
+            if not self.fired and end - self.above_since >= self.n_hold:
+                self.fired = True
+                return True
+        else:
+            self.above_since = None
+            if self.below_since is None:
+                self.below_since = end
+            if self.fired and end - self.below_since >= self.n_release:
+                self.fired = False
+        return False
 
 
 class BlinkCombo:
@@ -227,13 +387,18 @@ class BlinkCombo:
         # a blink is reported EDGE_GUARD_S after its peak (+ one update): only then is a combo complete
         self.n_close = int((hp["combo_gap_s"] + EDGE_GUARD_S + 0.1) * fs)
         self.max_n = max_combo(hp)
-        self.mapped = {int(k[5:]) for k, v in hp.get("actions", {}).items()
+        self.mapped = {int(k[5:]) for k, v in mode_actions(hp).items()
                        if v and k.startswith("blink") and k[5:].isdigit()}
         self.n_lock = int(hp.get("combo_lock_s", 0.25) * fs)
         self.lock_until = -1               # sample index: blinks up to here are dropped
         self.last_full = None              # last blink of the latest max-size combo
         self.chained = False               # current combo began right after a max-size combo
         self.blinks: List[int] = []
+        self.held: List[Tuple[int, float]] = []   # blinks waiting for hold(g) to clear
+
+    def cancel(self):
+        """A long blink: the blinks of the open combo were part of it (or are superseded)."""
+        self.blinks, self.chained = [], False
 
     def _close(self, done: list):
         n = len(self.blinks)
@@ -241,12 +406,17 @@ class BlinkCombo:
         done.append((name, self.blinks[-1]))
         self.blinks, self.chained = [], False
 
-    def update(self, fp1: np.ndarray, end: int, suppressed: Callable[[int], bool]):
+    def update(self, fp1: np.ndarray, end: int, suppressed: Callable[[int], bool],
+               hold: Callable[[int], bool] = lambda g: False):
         """fp1: (1, >= n_win). Returns (accepted blinks [(sample, uV)], ignored blinks,
-        finished combos [(event name, last_sample)])."""
+        finished combos [(event name, last_sample)]). hold(g) True: decide on that blink later."""
         new = self.det.update(fp1[:, -self.n_win:], end)
         kept, ignored, done = [], [], []
-        for g, h in sorted(new):
+        cand, self.held = sorted(self.held + new), []
+        for g, h in cand:
+            if self.held or hold(g):                               # keep the order of the blinks
+                self.held.append((g, h))
+                continue
             if suppressed(g):
                 ignored.append((g, h))
                 continue
@@ -264,27 +434,36 @@ class BlinkCombo:
                 self.last_full = g
                 self.lock_until = g + self.n_lock
                 self._close(done)
-        if self.blinks and end - self.blinks[-1] > self.n_close:
+        if self.blinks and not self.held and end - self.blinks[-1] > self.n_close:
             self._close(done)
         return kept, ignored, done
 
 
 class HybridDetector:
-    """All channels in, events out: [("clench" / "clench<n>" / "clench_hold" / "blink<n>", sample)].
+    """All channels in, events out: [("clench" / "clench<n>" / "clench_hold" / "blink<n>" / "blink_long" /
+    "alpha", sample)].
 
-    clench_combos (default: profile turns_by == "clench"): clenches are counted into combos
-    (ClenchCombo) and blink events are dropped. Otherwise single clenches and blink combos.
+    clench_combos (default: profile turns_by "clench" / "mixed"): clenches are counted into combos
+    (ClenchCombo); otherwise single clenches. blinks (default: turns_by "blink" / "mixed"): blink
+    combos and the long blink are passed on (a long blink only if it has an action); otherwise
+    dropped. "alpha" is detected only where it has an action (mixed_actions).
     """
 
-    def __init__(self, fs: int, ch_names: Sequence[str], hp: dict, clench_combos: Optional[bool] = None):
+    def __init__(self, fs: int, ch_names: Sequence[str], hp: dict, clench_combos: Optional[bool] = None,
+                 blinks: Optional[bool] = None):
         self.fs, self.hp = fs, hp
         if clench_combos is None:
-            clench_combos = turns_by(hp) == "clench"
+            clench_combos = globals()["clench_combos"](hp)
+        self.blinks = (not clench_combos or turns_by(hp) == "mixed") if blinks is None else blinks
+        self.emit_long = bool(mode_actions(hp).get("blink_long"))
+        self.emit_alpha = bool(mode_actions(hp).get("alpha"))       # alpha only where it has an action
         self.clench = ClenchDetector(fs, hp, on_release=clench_combos)
         self.ccombo = ClenchCombo(fs, hp) if clench_combos else None
         self.combo = BlinkCombo(fs, hp)
+        self.long = LongBlink(fs, hp)
+        self.alpha = AlphaDetector(fs, ch_names, hp)
         self.blink_row = list(ch_names).index(hp["blink_channel"])
-        self.n_need = max(self.clench.n_win, self.combo.n_win)
+        self.n_need = max(self.clench.n_win, self.combo.n_win, self.long.n_win, self.alpha.n_win)
         self.n_guard = int(hp["blink_guard_s"] * fs)
         self.emg_hist = collections.deque()          # (sample, env) of the last few seconds
         self.env = 0.0
@@ -293,6 +472,11 @@ class HybridDetector:
     def _near_emg(self, g: int) -> bool:
         level = self.hp["blink_guard_level"] * self.clench.thr
         return any(abs(s - g) <= self.n_guard + self.clench.n_rms and e >= level for s, e in self.emg_hist)
+
+    def _emg_during(self, a: int, b: int) -> bool:
+        level = self.hp["blink_guard_level"] * self.clench.thr
+        pad = self.n_guard + self.clench.n_rms
+        return any(a - pad <= s <= b + pad and e >= level for s, e in self.emg_hist)
 
     def process(self, raw: np.ndarray, end: int):
         """raw: (all channels, >= n_need) uV, newest sample index `end`.
@@ -311,9 +495,18 @@ class HybridDetector:
         self.emg_hist.append((end, self.env))
         while self.emg_hist and self.emg_hist[0][0] < end - 3 * self.fs:
             self.emg_hist.popleft()
-        kept, ignored, done = self.combo.update(raw[[self.blink_row]], end, self._near_emg)
-        if self.ccombo is None:
+        is_long = self.long.update(raw[self.blink_row], end, self._emg_during)
+        kept, ignored, done = self.combo.update(raw[[self.blink_row]], end,
+                                                lambda g: self._near_emg(g) or self.long.covers(g),
+                                                self.long.pending)
+        if is_long:
+            self.combo.cancel()
+        if self.blinks:
             events += done
+            if is_long and self.emit_long:
+                events.append(("blink_long", end))
+        if self.emit_alpha and self.alpha.update(raw, end, self.valid):
+            events.append(("alpha", end))
         return events, {"blinks": kept, "ignored": ignored}
 
 
@@ -339,8 +532,9 @@ class HybridController(threading.Thread):
         self.src, self.prof, self.driver = src, prof, driver
         self.hp = prof["hybrid"]
         self.turns = turns
-        self.det = HybridDetector(src.fs, src.ch_names, self.hp, clench_combos=(turns != "ssvep" and
-                                                                               turns_by(self.hp) == "clench"))
+        self.det = HybridDetector(src.fs, src.ch_names, self.hp,
+                                  clench_combos=turns != "ssvep" and clench_combos(self.hp),
+                                  blinks=turns != "ssvep" and uses_blinks(self.hp))
         self.actions: Dict[str, str] = active_actions(self.hp, turns)
         self.ssvep = None
         if turns == "ssvep":                      # mode B: left/right by SSVEP, forward by clench
@@ -360,6 +554,7 @@ class HybridController(threading.Thread):
         self.history: List[dict] = []             # every decided action (for tests / display)
         self.pending = collections.deque(maxlen=2)  # (event, label, sample, t) blocked by the previous step
         self.extra_t = 0.0                        # time of the last "blink_extra" / "clench_extra" warning
+        self.extra_kind = ""
         self.mock_event = ""                      # set by the UI when a mock key is pressed (logged once)
         self.car_event = ""                       # car link lost / reconnected (logged once)
         self.can_arm: Callable[[], bool] = lambda: True   # e.g. "the car link is up"
@@ -426,13 +621,16 @@ class HybridController(threading.Thread):
             else:
                 executed = self.driver.execute(label)
         if event in ("blink_extra", "clench_extra"):
-            self.extra_t = time.time()
+            self.extra_t, self.extra_kind = time.time(), event
         with self.lock:
             self.history.append({"t": time.time(), "sample": sample, "end": self.src.n_total - 1,
                                  "event": event, "label": label, "executed": executed})
         self.last_event = f"{event} -> {label.upper() if label else '(no action)'}" + \
                           ("" if executed or not label else ("  [not armed]" if not self.armed else
-                                                            ("  [queued]" if queued else "  [busy]")))
+                                                            ("  [queued]" if queued else
+                                                             "  [car not answering]" if
+                                                             time.time() - getattr(self.driver, "refused_t", 0.0) < 0.2
+                                                             else "  [busy]")))
         self.last_event_t = time.time()
         return label, executed
 

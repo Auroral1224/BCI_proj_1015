@@ -7,10 +7,16 @@ turns_by "clench" (default since 12/11), about 2.5 min of on-screen prompts:
   sets clench_uv (between resting / talking EMG and the weakest clench) and
   clench_combo_gap_s (from the relax gaps inside the double / triple clenches).
 turns_by "blink" (older mapping), about 2 min:
-  relax 20 s -> clench x5 -> double blink x5 -> triple blink x5 -> natural blinking 30 s
-  sets clench_uv, blink_uv and combo_gap_s.
+  relax 20 s -> clench x5 -> double blink x5 -> long blink (eyes shut ~1 s) x5 -> natural blinking 30 s
+  sets clench_uv, blink_uv, combo_gap_s and long_blink_uv (12/15: the long blink replaced the
+  triple blink; a profile that still maps "blink3" and not "blink_long" records triple blinks).
 Analysis replays the online detector (final/hybrid.py) over the recording, then replays
 again with the new values and reports hits / false triggers per phase.
+turns_by "mixed" (12/15: clench / alpha = forward, clench x2 = right, blink x2 = left), about 4 min:
+  relax 20 s -> clench x5 -> clench twice x5 -> double blink x5 -> eyes closed until the beep
+  (3.5 s) x5 -> hold 2 s x3 -> natural blinking 30 s -> talk / swallow 30 s
+  sets the clench values as "clench", the blink values as "blink", and alpha_ratio from the
+  alpha ratio on O1 / O2 with eyes closed vs open.
 The values are saved under "hybrid" in final/profiles/<subject>.json (SSVEP keys untouched).
 
   python -m final.hybrid_calibrate --subject alice                       # record + analyse
@@ -31,10 +37,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from final.calibrate import epochs_of, load_recording  # noqa: E402
 from final.config import RECORDING_DIR, load_profile, save_profile  # noqa: E402
-from final.hybrid import active_actions, replay, turns_by  # noqa: E402
+from final.hybrid import LONG_PRE_S, LONG_SMOOTH_S, active_actions, replay, turns_by  # noqa: E402
+from final.ssvep import alpha_ratio  # noqa: E402
 
-DO_S = {"clench": 2.0, "blink2": 2.5, "blink3": 3.0, "clench2": 3.0, "clench3": 4.0, "hold": 3.5}
+DO_S = {"clench": 2.0, "blink2": 2.5, "blink3": 3.0, "blink_long": 3.0, "clench2": 3.0, "clench3": 4.0, "hold": 3.5,
+        "alpha": 3.5}
 PROMPT = {"clench": "CLENCH your jaw once (about 0.5 s)", "blink2": "Blink TWICE", "blink3": "Blink THREE times",
+          "blink_long": "CLOSE your eyes for 1 second, then open",
+          "alpha": "CLOSE your eyes, relax - open at the beep",
           "clench2": "Clench TWICE (short, quick)", "clench3": "Clench THREE times (short, quick)",
           "hold": "Clench and HOLD for 2 seconds"}
 REST_S, RELAX_S, NATURAL_S, REPS = 2.0, 20.0, 30.0, 5
@@ -43,15 +53,33 @@ NUMBERS = "1 2 3 4 5 6 7 8 9 10 ... (then swallow a few times)"
 GAP_MIN_S, GAP_MAX_S = 0.6, 1.0     # clench_combo_gap_s limits (0.5 split doubles in the mock test, 12/11)
 BLINK_FLOOR_UV = 50.0          # Fp1 background reaches ~45 uV (starter_car notes): never go below
 BLINK_CANDIDATES = ("Fp1", "Fp2")   # frontal channels where blinks show as positive peaks
+LONG_FLOOR_UV = 25.0           # eyes-shut threshold never below this (slow drift on Fp1)
+ALPHA_MIN, ALPHA_MAX = 0.35, 0.9   # alpha_ratio limits
 
 
-def build_plan(reps=REPS, by="clench"):
+def is_blink_combo(lb: str) -> bool:
+    """"blink2" / "blink3" (counted blinks), not "blink_long"."""
+    return lb.startswith("blink") and lb[5:].isdigit()
+
+
+def turn_kind(hp: dict) -> str:
+    """Trial for the second blink turn: the long blink, unless the profile still maps blink x3 only."""
+    acts = hp.get("actions", {})
+    return "blink3" if acts.get("blink3") and not acts.get("blink_long") else "blink_long"
+
+
+def build_plan(reps=REPS, by="clench", second="blink_long"):
     plan = [("relax", "", RELAX_S)]
-    kinds = ("clench", "clench2", "clench3") if by == "clench" else ("clench", "blink2", "blink3")
+    kinds = {"clench": ("clench", "clench2", "clench3"), "mixed": ("clench", "clench2", "blink2", "alpha")}.get(
+        by, ("clench", "blink2", second))
     for kind in kinds:
         for _ in range(reps):
             plan += [("rest", "", REST_S), ("do", kind, DO_S[kind])]
-    if by == "clench":
+    if by == "mixed":
+        for _ in range(HOLD_REPS):
+            plan += [("rest", "", REST_S), ("do", "hold", DO_S["hold"])]
+        plan += [("rest", "", REST_S), ("natural", "", NATURAL_S), ("rest", "", REST_S), ("talk", "", TALK_S)]
+    elif by == "clench":
         for _ in range(HOLD_REPS):
             plan += [("rest", "", REST_S), ("do", "hold", DO_S["hold"])]
         plan += [("rest", "", REST_S), ("talk", "", TALK_S)]
@@ -67,7 +95,8 @@ def record(args) -> Path:
     from final import stimulus as st
 
     by = args.turns_by
-    plan = build_plan(args.reps, by)
+    second = turn_kind(load_profile(args.profile or args.subject)["hybrid"])
+    plan = build_plan(args.reps, by, second)
     total = sum(d for *_, d in plan)
     print(f"[INFO] {len(plan)} phases, about {total / 60:.1f} min.")
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
@@ -97,7 +126,10 @@ def record(args) -> Path:
                 big.draw(screen, "Press SPACE to start", (w // 2, h // 2), st.WHITE, "center")
                 what = (f"relax, clench once / twice / three times x{args.reps}, hold x{HOLD_REPS}, talk"
                         if by == "clench" else
-                        f"relax, clench x{args.reps}, double / triple blinks x{args.reps}, natural blinking")
+                        f"relax, clench once / twice, double blink, eyes closed x{args.reps}, hold x{HOLD_REPS}, "
+                        "natural blinking, talk" if by == "mixed" else
+                        f"relax, clench x{args.reps}, double / "
+                        f"{'long' if second == 'blink_long' else 'triple'} blinks x{args.reps}, natural blinking")
                 small.draw(screen, f"~{total / 60:.1f} min: {what}", (w // 2, h // 2 + 50), st.GREY, "midtop")
                 st.focus_hint(screen)
                 pygame.display.flip()
@@ -111,6 +143,8 @@ def record(args) -> Path:
                 src.add_marker(f"{kind}:{lb}" if lb else kind, now())
                 if kind == "do":
                     st.beep()
+                elif plan[phase_i - 1][1] == "alpha":               # eyes closed: the beep says "open"
+                    st.beep(1320.0)
                 if args.mock_eeg:                                   # simulated operator
                     if kind == "do" and lb in ("clench2", "clench3"):
                         src.mock_clenches(int(lb[-1]), lead_s=rng.uniform(0.3, 0.6))
@@ -120,6 +154,10 @@ def record(args) -> Path:
                     elif kind == "do" and lb == "clench":
                         src.mock_clench(dur_s=rng.uniform(0.5, 0.9), uv=rng.uniform(18, 30),
                                         lead_s=rng.uniform(0.3, 0.6))
+                    elif kind == "do" and lb == "alpha":
+                        src.mock_eyes_shut(rng.uniform(2.6, 3.1), lead_s=rng.uniform(0.3, 0.5))
+                    elif kind == "do" and lb == "blink_long":
+                        src.mock_long_blink(rng.uniform(1.0, 1.4), lead_s=rng.uniform(0.3, 0.6))
                     elif kind == "do":
                         src.mock_blinks(int(lb[-1]), lead_s=rng.uniform(0.3, 0.6))
                     elif kind == "rest" and rng.random() < 0.3:
@@ -163,16 +201,28 @@ def in_trial(sample, s, e, fs, tail_s=0.6):
     return s <= sample < e + int(tail_s * fs)
 
 
+def held_level(x: np.ndarray, fs: int, s: int, e: int, hold_s: float) -> float:
+    """Highest level of x (averaged over LONG_SMOOTH_S) held for hold_s within [s, e), measured
+    from the median of the LONG_PRE_S before s - what LongBlink compares with its threshold."""
+    pre = x[max(0, s - int(LONG_PRE_S * fs)):s]
+    seg = x[s:min(e, x.size)]
+    n_h, n_s = int(hold_s * fs), max(1, int(LONG_SMOOTH_S * fs))
+    if pre.size == 0 or seg.size < n_h + n_s:
+        return 0.0
+    y = np.convolve(seg - float(np.median(pre)), np.ones(n_s) / n_s, mode="valid")
+    return float(np.lib.stride_tricks.sliding_window_view(y, n_h).min(axis=1).max())
+
+
 def blink_peaks_in(trials, pk_s, pk_h, fs):
     """Per blink trial the k highest peaks (k = blinks asked for); returns (blink heights, other heights)."""
     blink, other = [], []
     for lb, s, e in trials:
         m = np.array([in_trial(g, s, e, fs) for g in pk_s], dtype=bool) if pk_s.size else np.zeros(0, bool)
-        if lb.startswith("blink"):
+        if is_blink_combo(lb):
             hs = sorted(pk_h[m], reverse=True)
             blink += hs[:int(lb[-1])]
             other += hs[int(lb[-1]):]          # more peaks than blinks asked for
-        else:
+        elif lb not in ("blink_long", "alpha"):  # eye closures: judged by LongBlink / alpha, not by peaks
             other += list(pk_h[m])             # clench trials: no blink asked for
     return blink, other
 
@@ -196,7 +246,7 @@ def choose_blink_channel(data, fs, names, probe, trials, current):
         pk_s = np.array([g for g, _ in peaks])
         pk_h = np.array([h for _, h in peaks])
         blink, other = blink_peaks_in(trials, pk_s, pk_h, fs)
-        n_asked = sum(int(lb[-1]) for lb, _, _ in trials if lb.startswith("blink"))
+        n_asked = sum(int(lb[-1]) for lb, _, _ in trials if is_blink_combo(lb))
         b = float(np.median(blink)) if blink else 0.0
         o = float(max(probe["blink_uv"], np.percentile(other, 90))) if other else float(probe["blink_uv"])
         rows.append({"channel": ch, "status": "ok", "blink_peaks": len(blink), "blinks_asked": n_asked,
@@ -232,7 +282,7 @@ def clench_runs(ends: np.ndarray, envs: np.ndarray, thr: float, fs: int, release
     return runs
 
 
-def analyse_clench(path: Path, prof: dict):
+def analyse_clench(path: Path, prof: dict, by: str = "clench", check: bool = True):
     """turns_by "clench": clench_uv and clench_combo_gap_s, then a replay check (see module doc).
     Also works on an older blink-plan recording (only its single-clench trials are checked)."""
     rec = load_recording(path)
@@ -240,7 +290,7 @@ def analyse_clench(path: Path, prof: dict):
     eps = epochs_of(rec)
     trials = [(lb, s, e) for kind, lb, s, e in eps if kind == "do"]
     quiet = [(kind, s, e) for kind, lb, s, e in eps if kind in ("relax", "natural", "rest", "talk")]
-    hp0 = {**prof["hybrid"], "turns_by": "clench"}
+    hp0 = {**prof["hybrid"], "turns_by": by}
     probe = {**hp0, "clench_uv": 1e9}
     _, ends, envs, _ = replay(data, fs, names, probe)
 
@@ -303,6 +353,10 @@ def analyse_clench(path: Path, prof: dict):
 
     # 3. validate: replay with the new values
     hp = {**hp0, "clench_uv": round(clench_uv, 2), "clench_combo_gap_s": round(combo_gap, 2)}
+    part = {"relax_uv": relax_hi, "talk_uv": talk_hi if talk.size else None, "clench_levels": clench_lv,
+            "single_clench_s": single_d, "hold_s": hold_d, "clench_combo_gaps": gaps}
+    if not check:
+        return hp, part
     events, *_ = replay(data, fs, names, hp)
     acts = active_actions(hp)
     acting = [(ev, x) for ev, x in events if acts.get(ev) or ev == "clench_hold"]
@@ -343,18 +397,105 @@ def analyse(path: Path, prof: dict, auto_blink=True, by=None):
     by = by or turns_by(prof["hybrid"])
     if by == "clench":
         return analyse_clench(path, prof)
+    if by == "mixed":
+        return analyse_mixed(path, prof, auto_blink)
     hp, rep = analyse_blink(path, {**prof, "hybrid": {**prof["hybrid"], "turns_by": "blink"}}, auto_blink)
     return hp, rep
 
 
-def analyse_blink(path: Path, prof: dict, auto_blink=True):
+def alpha_windows(data, fs, rows, spans, skip_s=0.0, win_s=1.0, step_s=0.25):
+    """alpha_ratio over win_s windows (step_s apart) inside each (s, e), from s + skip_s."""
+    out, w = [], int(win_s * fs)
+    for s, e in spans:
+        for a in range(s + int(skip_s * fs), e - w + 1, int(step_s * fs)):
+            out.append(alpha_ratio(data[rows, a:a + w], fs))
+    return np.array(out)
+
+
+def analyse_mixed(path: Path, prof: dict, auto_blink=True):
+    """turns_by "mixed": clench values as analyse_clench, blink values as analyse_blink, alpha_ratio
+    from eyes-closed trials vs eyes open, then one replay check of the mixed mapping."""
+    print("\n=== clench part ===")
+    hp_c, part_c = analyse_clench(path, prof, by="mixed", check=False)
+    print("\n=== blink part ===")
+    hp_b, part_b = analyse_blink(path, {**prof, "hybrid": {**hp_c, "turns_by": "blink"}}, auto_blink, check=False)
+    hp = {**hp_c, **{k: hp_b[k] for k in ("blink_channel", "blink_uv", "combo_gap_s", "long_blink_uv") if k in hp_b},
+          "turns_by": "mixed"}
+    rec = load_recording(path)
+    fs, data, names = rec["fs"], rec["data"].astype(np.float64), rec["ch_names"]
+    eps = epochs_of(rec)
+    trials = [(lb, s, e) for kind, lb, s, e in eps if kind == "do"]
+    quiet = [(kind, s, e) for kind, lb, s, e in eps if kind in ("relax", "natural", "rest", "talk")]
+
+    # 4. alpha: eyes closed (from 1.5 s into the trial: read the prompt, close, alpha rises) vs eyes open
+    #    (relax, natural blinking, talking)
+    rows = [names.index(c) for c in hp.get("alpha_channels", ("O1", "O2"))
+            if c in names and float(np.std(data[names.index(c)] - np.median(data[names.index(c)]))) > 0.05]
+    print(f"\n[4] Alpha (8-13 Hz / 4-30 Hz power, 1 s windows) on {[names[r] for r in rows]}")
+    closed = alpha_windows(data, fs, rows, [(s, e) for lb, s, e in trials if lb == "alpha"], skip_s=1.5) \
+        if rows else np.zeros(0)
+    opened = alpha_windows(data, fs, rows, [(s, e) for kind, s, e in quiet if kind != "rest"]) \
+        if rows else np.zeros(0)
+    alpha_res = {}
+    if closed.size and opened.size:
+        lo, hi = float(np.percentile(closed, 20)), float(np.percentile(opened, 99))
+        if lo > hi:
+            thr = (lo + hi) / 2
+        else:
+            thr = 1.05 * hi
+            print("  [WARN] Eyes-closed alpha is not clearly above eyes-open alpha: alpha FORWARD will be "
+                  "rare or never. Relax with the eyes closed, check O1 / O2 contact.")
+        thr = float(np.clip(thr, ALPHA_MIN, ALPHA_MAX))
+        print(f"  eyes closed: median {np.median(closed):.2f}, 20% {lo:.2f};  eyes open: median "
+              f"{np.median(opened):.2f}, 99% {hi:.2f}  -> alpha_ratio {thr:.2f}")
+        hp["alpha_ratio"] = round(thr, 3)
+        alpha_res = {"closed_median": float(np.median(closed)), "closed_p20": lo,
+                     "open_median": float(np.median(opened)), "open_p99": hi, "alpha_ratio": thr}
+    else:
+        print(f"  [WARN] No eyes-closed trials or no usable O1 / O2 - keeping alpha_ratio {hp.get('alpha_ratio')}")
+
+    # 5. check: replay the mixed mapping
+    events, *_ = replay(data, fs, names, hp)
+    acts = active_actions(hp)
+    acting = [(ev, x) for ev, x in events if acts.get(ev) or ev == "clench_hold"]
+    t_tail = float(hp.get("clench_combo_gap_s", 0.8)) + 1.0
+    print("\n[5] Check (replaying the online detector, mixed mapping)")
+    res = {}
+    for kind in ("clench", "clench2", "blink2", "alpha", "hold"):
+        tr = [(s, e) for lb, s, e in trials if lb == kind]
+        if not tr:
+            continue
+        want = "clench_hold" if kind == "hold" else kind
+        got = [[ev for ev, x in acting if in_trial(x, s, e, fs, t_tail)] for s, e in tr]
+        hit = sum(1 for g in got if want in g)
+        wrong = sum(1 for g in got for ev in g if ev != want)
+        res[kind] = {"trials": len(tr), "hit": hit, "wrong": wrong, "events": got}
+        label = "pause" if kind == "hold" else (acts.get(kind, "-") or "-")
+        print(f"  {kind:>7} -> {label:>7}: {hit}/{len(tr)} detected, {wrong} wrong"
+              + (f"  {[g for g in got if g != [want]]}" if wrong or hit < len(tr) else ""))
+    in_trials = lambda x: any(in_trial(x, s, e, fs, t_tail) for _, s, e in trials)  # noqa: E731
+    false = [(ev, x) for ev, x in acting if not in_trials(x)]
+    quiet_s = sum(e - s for _, s, e in quiet) / fs
+    res["false"] = {"count": len(false), "seconds": quiet_s, "events": [ev for ev, _ in false]}
+    print(f"  false commands outside the trials (relax / rest / natural blinking / talk, {quiet_s:.0f} s): "
+          f"{len(false)}" + (f" {[ev for ev, _ in false]}" if false else ""))
+    ok = all(r["hit"] >= r["trials"] - 1 and r["wrong"] <= 1 for k, r in res.items() if k != "false") \
+        and not false and res.get("clench", {}).get("hit") == res.get("clench", {}).get("trials") \
+        and all(r["hit"] == r["trials"] for k, r in res.items() if k == "hold")
+    print("  [OK] Usable." if ok else "  [WARN] Not reliable yet: see the lines above (clench firmer, blink "
+                                      "clearly, keep the eyes closed and relaxed until the beep).")
+    return hp, {"recording": path.name, "turns_by": "mixed", **part_c, **part_b, "alpha": alpha_res,
+                "hybrid": hp, "check": res, "ok": ok}
+
+
+def analyse_blink(path: Path, prof: dict, auto_blink=True, check: bool = True):
     rec = load_recording(path)
     fs, data, names = rec["fs"], rec["data"].astype(np.float64), rec["ch_names"]
     eps = epochs_of(rec)
     trials = [(lb, s, e) for kind, lb, s, e in eps if kind == "do"]
     quiet = [(kind, s, e) for kind, lb, s, e in eps if kind in ("relax", "natural", "rest")]
     hp0 = dict(prof["hybrid"])
-    probe = {**hp0, "clench_uv": 1e9, "blink_uv": 30.0, "blink_guard_level": 1e9}
+    probe = {**hp0, "clench_uv": 1e9, "blink_uv": 30.0, "blink_guard_level": 1e9, "long_blink_uv": 1e9}
 
     # 0. blink channel: Fp1 or Fp2, whichever separates blinks from everything else better
     blink_rows = []
@@ -402,7 +543,7 @@ def analyse_blink(path: Path, prof: dict, auto_blink=True):
     # 2. blinks: top-k peaks inside each double / triple trial
     heights, gaps = [], []
     for lb, s, e in trials:
-        if not lb.startswith("blink"):
+        if not is_blink_combo(lb):
             continue
         k = int(lb[-1])
         m = np.array([in_trial(g, s, e, fs) for g in pk_s], dtype=bool) if pk_s.size else np.zeros(0, bool)
@@ -425,14 +566,41 @@ def analyse_blink(path: Path, prof: dict, auto_blink=True):
     else:
         combo_gap = hp0["combo_gap_s"]
 
+    # 2b. long blinks: the highest level held for long_blink_s in each eyes-shut trial
+    long_s = float(hp0.get("long_blink_s", 0.8))
+    x = hp0.get("blink_polarity", 1) * data[names.index(hp0["blink_channel"])]
+    sustained = lambda s, e: held_level(x, fs, s, e, long_s)           # noqa: E731
+    long_lv = [sustained(s, e + int(0.6 * fs)) for lb, s, e in trials if lb == "blink_long"]
+    chunk = int(3.0 * fs)
+    calm = [sustained(a, a + chunk) for kind, s, e in quiet if kind != "rest"
+            for a in range(s, e - chunk + 1, chunk)] + \
+           [sustained(s, e + int(0.6 * fs)) for lb, s, e in trials if is_blink_combo(lb)]
+    calm_hi = float(np.percentile(calm, 99)) if calm else 0.0
+    long_uv = hp0.get("long_blink_uv")
+    if long_lv:
+        lo = float(np.percentile(long_lv, 10))
+        long_uv = float(max(LONG_FLOOR_UV, 1.3 * calm_hi, min(0.5 * blink_uv, 0.6 * lo)))
+        print(f"\n[2b] Long blinks (level held {long_s:g} s on {hp0['blink_channel']}, vs the 0.5 s before)")
+        print("  eyes-shut trials: " + ", ".join(f"{v:.0f}" for v in long_lv) + " uV; "
+              f"relax / natural blinking / double blinks 99%: {calm_hi:.0f} uV -> long_blink_uv {long_uv:.0f}")
+        if lo < 1.3 * long_uv:
+            print("  [WARN] Some closures are barely above the threshold: shut the eyes fully for a full second.")
+
     # 3. validate: replay with the new values
     hp = {**hp0, "clench_uv": round(clench_uv, 2), "blink_uv": round(blink_uv, 1), "combo_gap_s": round(combo_gap, 2)}
+    if long_uv is not None:
+        hp["long_blink_uv"] = round(float(long_uv), 1)
+    if not check:
+        return hp, {"blink_channel_search": blink_rows, "blink_heights": heights, "combo_gaps": gaps,
+                    "long_levels": long_lv, "long_calm_uv": calm_hi}
     events, *_ = replay(data, fs, names, hp)
     acting = [(ev, s) for ev, s in events if active_actions(hp).get(ev)]
     print("\n[3] Check (replaying the online detector with these values)")
     res = {}
-    for kind in ("clench", "blink2", "blink3"):
+    for kind in ("clench", "blink2", "blink3", "blink_long"):
         tr = [(s, e) for lb, s, e in trials if lb == kind]
+        if not tr:
+            continue
         hit = sum(1 for s, e in tr if any(ev == kind and in_trial(x, s, e, fs) for ev, x in acting))
         wrong = sum(1 for s, e in tr for ev, x in acting if ev != kind and in_trial(x, s, e, fs))
         res[kind] = {"trials": len(tr), "hit": hit, "wrong": wrong}
@@ -449,6 +617,7 @@ def analyse_blink(path: Path, prof: dict, auto_blink=True):
                                       "or check Fp1 contact.")
     return hp, {"recording": path.name, "blink_channel_search": blink_rows,
                 "noise_uv": noise_hi, "clench_levels": clench_lv, "blink_heights": heights,
+                "long_levels": long_lv, "long_calm_uv": calm_hi,
                 "combo_gaps": gaps, "hybrid": hp, "check": res, "ok": ok}
 
 
@@ -464,7 +633,7 @@ def main():
     p.add_argument("--autostart", action="store_true")
     p.add_argument("--auto-blink-channel", action=argparse.BooleanOptionalAction, default=True,
                    help="Pick Fp1 or Fp2 for blinks, whichever separates them better (default on)")
-    p.add_argument("--turns-by", choices=("clench", "blink"), default=None,
+    p.add_argument("--turns-by", choices=("clench", "blink", "mixed"), default=None,
                    help="clench = clench combos turn (default), blink = blink combos turn (default: the profile's)")
     p.add_argument("--no-save", action="store_true", help="Print only; write no report and no profile")
     args = p.parse_args()

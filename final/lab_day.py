@@ -27,7 +27,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # allow `python final/lab_day.py`
 
 from final.config import CAR_NAME, LOG_DIR, RECORDING_DIR, load_profile, ordered_freqs, turn_settings  # noqa: E402
-from final.hybrid import turns_by  # noqa: E402
+from final.hybrid import active_actions, turns_by  # noqa: E402
 from final.record_session import build_plan  # noqa: E402
 
 STEPS = ("check", "record", "calibrate", "verify", "drive")
@@ -123,6 +123,8 @@ def step_check(args, ctx) -> bool:
             need_ch = list(prof["channels"])
         elif turns_by(prof["hybrid"]) == "blink":
             need_ch = [prof["hybrid"]["blink_channel"]]
+        elif turns_by(prof["hybrid"]) == "mixed":          # blinks on Fp1, alpha on O1 / O2
+            need_ch = [prof["hybrid"]["blink_channel"]] + list(prof["hybrid"].get("alpha_channels", ["O1", "O2"]))
         else:
             need_ch = []                       # clench combos: any 2 good channels (Fp1 not needed)
         if len(ctx["good_channels"]) < 2:
@@ -160,11 +162,15 @@ def hybrid_argv(args):
 
 
 def step_record_hybrid(args, ctx) -> bool:
-    if turns_by(load_profile(args.subject)["hybrid"]) == "clench":
+    by = turns_by(load_profile(args.subject)["hybrid"])
+    if by == "mixed":
+        print("  約 4 分鐘：放鬆 20 秒 → 咬一下 ×5 → 咬兩下 ×5 → 眨兩下 ×5 → 閉眼放鬆到嗶聲（3.5 秒）×5 → 咬住 2 秒 ×3 → "
+              "自然眨眼 30 秒 → 念數字／吞口水 30 秒（依畫面提示，嗶聲時做）。")
+    elif by == "clench":
         print("  約 2.5 分鐘：放鬆 20 秒 → 咬一下 ×5 → 咬兩下 ×5 → 咬三下 ×5 → 咬住 2 秒 ×3 → 念數字／吞口水 30 秒"
               "（依畫面提示，嗶聲時做；咬一下要短，約 0.5 秒）。")
     else:
-        print("  約 2 分鐘：放鬆 20 秒 → 咬牙 ×5 → 眨兩下 ×5 → 眨三下 ×5 → 自然眨眼 30 秒（依畫面提示，嗶聲時做）。")
+        print("  約 2 分鐘：放鬆 20 秒 → 咬牙 ×5 → 眨兩下 ×5 → 閉眼 1 秒（長眨眼）×5 → 自然眨眼 30 秒（依畫面提示，嗶聲時做）。")
     print("  錄完會直接算門檻並存設定檔。")
     before = latest_recording(args.subject, hybrid=True)
     code = run_module("hybrid_calibrate", *hybrid_argv(args))
@@ -185,7 +191,16 @@ def summarize_hybrid(rec) -> bool:
     hp, chk = rep["hybrid"], rep["check"]
     weakest = min(rep['clench_levels'] or [float('nan')])
     print("\n" + "-" * 64 + "\n  混合式校正摘要")
-    if rep.get("turns_by") == "clench":
+    if rep.get("turns_by") == "mixed":
+        talk = f"、說話 {rep['talk_uv']:.1f}" if rep.get("talk_uv") is not None else ""
+        a = rep.get("alpha") or {}
+        print(f"  咬牙門檻 {hp['clench_uv']:.1f} uV（靜止 {rep['relax_uv']:.1f}{talk}、最弱咬牙 {weakest:.1f}）；"
+              f"連咬間隔 ≤ {hp['clench_combo_gap_s']:.2f} 秒；眨眼門檻 {hp['blink_uv']:.0f} uV；"
+              f"連眨間隔 ≤ {hp['combo_gap_s']:.2f} 秒")
+        if a:
+            print(f"  alpha 門檻 {hp['alpha_ratio']:.2f}（閉眼中位數 {a['closed_median']:.2f}、睜眼 99% {a['open_p99']:.2f}）")
+        kinds = ("clench", "clench2", "blink2", "alpha", "hold")
+    elif rep.get("turns_by") == "clench":
         talk = f"、說話 {rep['talk_uv']:.1f}" if rep.get("talk_uv") is not None else ""
         print(f"  咬牙門檻 {hp['clench_uv']:.1f} uV（靜止 {rep['relax_uv']:.1f}{talk}、最弱咬牙 {weakest:.1f}）；"
               f"連咬間隔 ≤ {hp['clench_combo_gap_s']:.2f} 秒")
@@ -193,13 +208,13 @@ def summarize_hybrid(rec) -> bool:
     else:
         print(f"  咬牙門檻 {hp['clench_uv']:.1f} uV（靜止 {rep['noise_uv']:.1f}、最弱咬牙 {weakest:.1f}）；"
               f"眨眼門檻 {hp['blink_uv']:.0f} uV；連眨間隔 ≤ {hp['combo_gap_s']:.2f} 秒")
-        kinds = ("clench", "blink2", "blink3")
+        kinds = ("clench", "blink2", "blink3", "blink_long")
     for k in kinds:
         if k not in chk:
             continue
         r = chk[k]
-        label = "pause" if k == "hold" else (hp['actions'].get(k) or '-')
-        print(f"  {k:>7} → {label:>7}：{r['hit']}/{r['trials']} 偵測到、錯 {r['wrong']}")
+        label = "pause" if k == "hold" else (active_actions(hp).get(k) or '-')
+        print(f"  {k:>10} → {label:>7}：{r['hit']}/{r['trials']} 偵測到、錯 {r['wrong']}")
     print(f"  非指令時段誤觸 {chk['false']['count']} 次 / {chk['false']['seconds']:.0f} 秒")
     print("  [OK] 可以試車。" if rep["ok"] else
           "  [未達標] 建議重錄：咬牙用力一點、短而明確、每組之間停 1 秒；檢查電極與參考電極接觸。")
@@ -306,8 +321,8 @@ def step_verify(args, ctx) -> bool:
     argv = ["--mode", args.mode, "--profile", args.subject]
     if args.mode == "hybrid":
         argv += ["--turns", args.turns]
-        what = "咬一下／咬兩下／咬三下" if args.turns != "ssvep" and \
-            turns_by(load_profile(args.subject)["hybrid"]) == "clench" else "咬牙／眨兩下／眨三下"
+        by = "ssvep" if args.turns == "ssvep" else turns_by(load_profile(args.subject)["hybrid"])
+        what = {"clench": "咬一下／咬兩下／咬三下", "mixed": "咬一下／咬兩下／眨兩下／閉眼"}.get(by, "咬牙／眨兩下／長眨眼")
         print(f"  約 3 分鐘：{what}各 5 次（嗶聲後 5 秒內做一次），再測放鬆、說話、吞口水、轉頭的誤觸。")
     else:
         print("  約 4 分鐘：依紅框注視 LEFT／FORWARD／RIGHT 各 5 次（每次 8 秒），注視中央 30 秒 ×2，閉眼 10 秒。")
