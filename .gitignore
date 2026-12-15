@@ -47,3 +47,10 @@ ehthumbs.db
 # ==========================================
 *.log
 *.tmp
+
+# ==========================================
+# Final project: collaboration notes & local data (not for submission)
+# ==========================================
+REVIEW.md
+final/logs/
+final/recordings/

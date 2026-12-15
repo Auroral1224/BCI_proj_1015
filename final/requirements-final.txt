@@ -1,0 +1,8 @@
+﻿# Everything the final-project code needs (course packages + pygame-ce for the stimulus screen)
+numpy>=1.26.0
+scipy>=1.13.0
+pylsl>=1.16.2
+pyserial>=3.5
+keyboard>=0.13.5
+colorama>=0.4.6
+pygame-ce>=2.5

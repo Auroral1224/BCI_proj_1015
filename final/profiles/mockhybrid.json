@@ -1,0 +1,53 @@
+{
+  "name": "mockhybrid",
+  "freqs": {
+    "left": 9.0,
+    "forward": 12.0,
+    "right": 15.0
+  },
+  "channels": [
+    "O1",
+    "O2",
+    "Pz"
+  ],
+  "harmonics": 3,
+  "fbcca": false,
+  "window_s": 2.5,
+  "update_s": 0.2,
+  "baseline": {
+    "left": 0.0896,
+    "forward": 0.0656,
+    "right": 0.0445
+  },
+  "score_threshold": 0.1147,
+  "margin": 0.02,
+  "votes": 3,
+  "refractory_s": 0.5,
+  "step_s": {
+    "forward": 0.6,
+    "left": 0.35,
+    "right": 0.35
+  },
+  "settle_s": 0.3,
+  "hybrid": {
+    "actions": {
+      "clench": "forward",
+      "blink2": "left",
+      "blink_long": "right"
+    },
+    "clench_band": [
+      30.0,
+      200.0
+    ],
+    "clench_uv": 6.31,
+    "clench_min_s": 0.3,
+    "clench_release_s": 0.2,
+    "blink_channel": "Fp1",
+    "blink_uv": 64.8,
+    "combo_gap_s": 0.69,
+    "blink_guard_s": 0.3,
+    "blink_guard_level": 1.0,
+    "update_s": 0.05
+  },
+  "alpha_threshold": 0.5625
+}

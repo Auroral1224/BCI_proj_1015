@@ -1,0 +1,33 @@
+{
+  "name": "mockbase3",
+  "freqs": {
+    "left": 9.0,
+    "forward": 12.0,
+    "right": 15.0
+  },
+  "channels": [
+    "O1",
+    "O2",
+    "Pz"
+  ],
+  "harmonics": 3,
+  "fbcca": false,
+  "window_s": 2.5,
+  "update_s": 0.2,
+  "baseline": {
+    "left": 0.0896,
+    "forward": 0.0656,
+    "right": 0.0445
+  },
+  "score_threshold": 0.1147,
+  "margin": 0.02,
+  "votes": 3,
+  "refractory_s": 0.5,
+  "step_s": {
+    "forward": 0.6,
+    "left": 0.35,
+    "right": 0.35
+  },
+  "settle_s": 0.3,
+  "alpha_threshold": 0.5625
+}
