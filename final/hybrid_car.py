@@ -32,8 +32,8 @@ import pygame
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from final.car_driver import SimCar, StepDriver  # noqa: E402
-from final.car_link import CarLink  # noqa: E402
-from final.config import CAR_NAME, LOG_DIR, load_profile  # noqa: E402
+from final.car_link import CarLink, speed_kwargs  # noqa: E402
+from final.config import CAR_NAME, LOG_DIR, load_profile, turn_settings  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
 from final.hybrid import HybridController, active_actions, turns_by  # noqa: E402
 from final.ssvep_car import shutdown  # noqa: E402
@@ -80,14 +80,17 @@ def main():
           + ("; LEFT / RIGHT by SSVEP" if args.turns == "ssvep" else "")
           + (f"; pause >= {hp['clench_combo_gap_s']:g} s between commands" if combos else ""))
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
-    car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name)
+    print("[INFO] " + turn_settings(prof))
+    sim = SimCar() if (args.mock_car or args.sim) else None
+    car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name, **speed_kwargs(prof),
+                  on_tx=sim.command if sim else None)
     car.stop()
     driver = StepDriver(car, prof["step_s"], prof["settle_s"])
-    sim = SimCar() if (args.mock_car or args.sim) else None
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"hybrid_{prof['name']}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
     ctrl = HybridController(src, prof, driver, log_path, turns=args.turns)
     ctrl.can_arm = lambda: car.usable
+    ctrl.car_event = car.setup_note                      # first log row: turning-speed commands sent
     car.on_lost.append(ctrl.link_lost)
     car.on_reconnect.append(ctrl.link_back)
     ctrl.start()

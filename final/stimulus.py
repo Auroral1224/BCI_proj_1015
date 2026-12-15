@@ -214,7 +214,8 @@ def draw_sim(screen, area: pygame.Rect, sim, action: Optional[str], text: Text):
     pygame.draw.polygon(screen, WHITE if ok else RED, [tip, lft, rgt])
     screen.set_clip(None)
     pygame.draw.rect(screen, GREY, area, 1)
-    text.draw(screen, "SIM CAR" + ("" if ok else "  OUT OF BOUNDS"), (area.x + 6, area.y + 4),
-              WHITE if ok else RED)
+    tf = getattr(sim, "turn_factor", 1.0)
+    text.draw(screen, "SIM CAR" + (f"  turn x{tf:.2f}" if tf < 0.999 else "") + ("" if ok else "  OUT OF BOUNDS"),
+              (area.x + 6, area.y + 4), WHITE if ok else RED)
     if action:
         text.draw(screen, action.upper(), (area.right - 6, area.y + 4), GREEN, "topright")

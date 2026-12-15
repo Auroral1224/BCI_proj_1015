@@ -17,6 +17,9 @@ character (BT.println), which this class uses as a heartbeat:
     receiver) and incoming-only Bluetooth ports are never touched. On success: three
     STOPs, and the program stays DISARMED until the operator arms again
   * close(): STOP, then wait for its echo (retried up to confirm_s)
+  * turning speed: after every connect and reconnect (after the STOPs, before the program may
+    arm: usable stays False meanwhile) send SPEED_UP '7' x reset_up, then SPEED_DOWN '8' x
+    speed_down, 0.1 s apart. Never while driving (only right after a connect, the car stopped).
 
 A car that never echoed (handshake failed at start) can only be watched through write
 errors; status() reports that so the screen can warn.
@@ -32,6 +35,7 @@ import time
 from typing import Callable, List, Optional, Tuple
 
 from core import CarController
+from final.config import SPEED_DOWN_CMD, SPEED_UP_CMD
 
 try:
     import serial
@@ -93,10 +97,18 @@ def scan_ports() -> List[str]:
     return [p.device for p in CarController.get_auto_port_candidates() if not excluded(p)]
 
 
+def speed_kwargs(prof: dict) -> dict:
+    """CarLink keyword arguments for the profile's turning speed (profile "car" section)."""
+    car = prof.get("car", {})
+    return {"speed_down": int(car.get("turn_speed_down", 0) or 0),
+            "reset_up": int(car.get("turn_speed_reset_up", 0) or 0)}
+
+
 class CarLink:
     def __init__(self, port: Optional[str] = None, mock: bool = False, car_name: Optional[str] = None,
                  heartbeat_s: float = 0.5, timeout_s: float = 2.0, reconnect_s: float = 2.0,
-                 baudrate: int = 9600, verbose: bool = True):
+                 baudrate: int = 9600, verbose: bool = True, speed_down: int = 0, reset_up: int = 0,
+                 on_tx: Optional[Callable[[str], None]] = None, setup_gap_s: float = 0.1):
         self.mock = mock
         self.port = port
         self.car_name = car_name
@@ -121,10 +133,16 @@ class CarLink:
         self.mock_fault: Optional[str] = None        # mock: None / "write" (exception) / "silent" (no echo)
         self.mock_down_until = 0.0
         self._mac = None
-        self._reconnecting = False                   # link back, but the 3 STOPs not yet sent
+        self._reconnecting = False                   # link back, but the STOPs / speed setup not yet sent
         self._running = True
+        self.speed_down, self.reset_up = max(0, int(speed_down)), max(0, int(reset_up))
+        self.setup_gap_s = setup_gap_s
+        self.on_tx: List[Callable[[str], None]] = [on_tx] if on_tx else []   # every command written
+        self.speed_sent = {SPEED_UP_CMD: 0, SPEED_DOWN_CMD: 0}               # every '7' / '8' written (logs)
+        self.setup_note = ""                         # e.g. "speed 7x5 8x3" after the last setup
         if mock:
             self.port, self.connected, self.ever_connected, self.echo_seen = "MOCK", True, True, True
+            self._speed_setup()
         else:
             self._initial_connect()
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -194,9 +212,32 @@ class CarLink:
             # scanned ports must answer (a scan must not latch onto some other device)
             if self._open(dev, need_echo=(how == "scan")):
                 self._event("connected", dev)
+                self._speed_setup()
                 return
         self.lost_reason = "car not found"
         self._say("[CAR] no car found - will keep trying (pair / power on the car)", red=True)
+
+    def _speed_setup(self) -> bool:
+        """Turning-speed commands after a connect (the car is stopped; the program cannot arm yet)."""
+        if not (self.reset_up or self.speed_down):
+            return True
+        if self.last_command not in (None, "0"):     # never while driving (cannot happen right after a connect)
+            self._say("[CAR] speed setup skipped: the car is not stopped", red=True)
+            return False
+        n = {SPEED_UP_CMD: 0, SPEED_DOWN_CMD: 0}
+        for cmd, count in ((SPEED_UP_CMD, self.reset_up), (SPEED_DOWN_CMD, self.speed_down)):
+            for _ in range(count):
+                if not self._write(cmd):
+                    break
+                n[cmd] += 1
+                time.sleep(self.setup_gap_s)
+        self._write("0")
+        self.last_command = "0"
+        self.setup_note = f"speed {SPEED_UP_CMD}x{n[SPEED_UP_CMD]} {SPEED_DOWN_CMD}x{n[SPEED_DOWN_CMD]}"
+        self._event("speed_setup", self.setup_note)
+        self._say(f"[CAR] turning speed set: sent '{SPEED_UP_CMD}' x {n[SPEED_UP_CMD]}, "
+                  f"'{SPEED_DOWN_CMD}' x {n[SPEED_DOWN_CMD]}")
+        return n[SPEED_UP_CMD] == self.reset_up and n[SPEED_DOWN_CMD] == self.speed_down
 
     def _reconnect(self) -> bool:
         if self.mock:
@@ -239,6 +280,13 @@ class CarLink:
         if err is not None:
             self._lost(f"write error: {err}")
             return False
+        if cmd in self.speed_sent:
+            self.speed_sent[cmd] += 1
+        for cb in self.on_tx:
+            try:
+                cb(cmd)
+            except Exception:
+                pass
         return True
 
     def _read(self):
@@ -300,12 +348,13 @@ class CarLink:
                             self._write("0")
                             time.sleep(0.05)
                         self.last_command = "0"
+                        self._speed_setup()
                         self.reconnected_t = time.time()
                         self._event("reconnected", self.port or "")
                         self._say(f"[CAR] reconnected {self.port} - still DISARMED, arm again to drive")
                         for cb in list(self.on_reconnect):
                             try:
-                                cb(self.port or "")
+                                cb((self.port or "") + (f" ({self.setup_note})" if self.setup_note else ""))
                             except Exception:
                                 pass
                     self._reconnecting = False
@@ -314,7 +363,7 @@ class CarLink:
 
     @property
     def usable(self) -> bool:
-        """Connected and not in the middle of a reconnect: the programs may arm only then."""
+        """Connected and not in the middle of a reconnect / speed setup: the programs may arm only then."""
         return self.connected and not self._reconnecting
 
     # ------------------------------------------------------------- CarController API

@@ -26,6 +26,10 @@ CAR_CMD = {"forward": "1", "left": "3", "right": "4"}
 # --car-name overrides. Used to find the car's COM port when --port is not given.
 CAR_NAME = "CECNL1"
 
+# Car firmware commands that change the turning speed (12/15; effect per command, limits and
+# whether it survives a power cycle / Bluetooth reconnect are unknown - measure in the lab)
+SPEED_UP_CMD, SPEED_DOWN_CMD = "7", "8"
+
 DEFAULT_PROFILE = {
     "name": "default",
     # Flicker frequency (Hz) of each on-screen target. Avoid pairs where one is a
@@ -48,6 +52,11 @@ DEFAULT_PROFILE = {
     # Step control: each decision drives the car for a fixed time, then STOP
     "step_s": {"forward": 0.6, "left": 0.35, "right": 0.35},
     "settle_s": 0.3,          # pause after a step before the next one may start
+    # Turning speed (final/car_link.py, sent after every (re)connect, before the car can be armed,
+    # never while driving): first SPEED_UP '7' x turn_speed_reset_up (push the speed to its top =
+    # a known start, if the firmware has a top), then SPEED_DOWN '8' x turn_speed_down. 0 = not sent.
+    # The other way to turn less: shorter step_s.left / right (down to 0.05 s).
+    "car": {"turn_speed_down": 0, "turn_speed_reset_up": 0},
     # Hybrid control (final/hybrid_car.py): jaw clench combos (EMG), optionally blink combos (EOG on Fp1).
     # Thresholds are set per operator by final/hybrid_calibrate.py.
     "hybrid": {
@@ -112,6 +121,14 @@ def save_profile(profile: dict, name: str) -> Path:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(profile, f, indent=2, ensure_ascii=False)
     return path
+
+
+def turn_settings(profile: dict) -> str:
+    """One line for the console: how far one turn goes."""
+    st, car = profile["step_s"], profile.get("car", {})
+    return (f"turn: step_s left {st.get('left', 0):g} s / right {st.get('right', 0):g} s, "
+            f"speed '7' x {int(car.get('turn_speed_reset_up', 0))} then '8' x {int(car.get('turn_speed_down', 0))}"
+            " after each connect")
 
 
 def ordered_freqs(profile: dict):

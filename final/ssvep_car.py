@@ -32,8 +32,8 @@ import pygame
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # allow `python final/ssvep_car.py`
 
 from final.car_driver import SimCar, StepDriver  # noqa: E402
-from final.car_link import CarLink  # noqa: E402
-from final.config import CAR_NAME, LOG_DIR, load_profile, ordered_freqs  # noqa: E402
+from final.car_link import CarLink, speed_kwargs  # noqa: E402
+from final.config import CAR_NAME, LOG_DIR, load_profile, ordered_freqs, turn_settings  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
 from final.ssvep import Decider, SSVEPClassifier, baseline_vector  # noqa: E402
 from final import stimulus as st  # noqa: E402
@@ -154,15 +154,18 @@ def main():
     print("[INFO] Targets: " + ", ".join(f"{lb}={f:g}Hz" for lb, f in freq_of.items()))
 
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
-    car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name)
+    print("[INFO] " + turn_settings(prof))
+    sim = SimCar() if (args.mock_car or args.sim) else None
+    car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name, **speed_kwargs(prof),
+                  on_tx=sim.command if sim else None)
     car.stop()
     driver = StepDriver(car, prof["step_s"], prof["settle_s"])
-    sim = SimCar() if (args.mock_car or args.sim) else None
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"run_{prof['name']}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
     ctrl = Controller(src, prof, driver, log_path)
     ctrl.can_arm = lambda: car.usable
+    ctrl.car_event = car.setup_note                      # first log row: turning-speed commands sent
     car.on_lost.append(ctrl.link_lost)
     car.on_reconnect.append(ctrl.link_back)
     ctrl.start()

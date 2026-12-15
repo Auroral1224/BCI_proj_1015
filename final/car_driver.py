@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Dict, Optional
 
-from .config import CAR_CMD
+from .config import CAR_CMD, SPEED_DOWN_CMD, SPEED_UP_CMD
 
 
 class StepDriver:
@@ -61,12 +61,26 @@ class StepDriver:
 
 
 class SimCar:
-    """Very rough kinematics: forward = straight line, left/right = turn in place."""
+    """Very rough kinematics: forward = straight line, left/right = turn in place.
+
+    Turning-speed commands (command(), wired to CarLink.on_tx): each SPEED_DOWN '8' multiplies
+    the turn rate by TURN_STEP, each SPEED_UP '7' divides by it, within [TURN_MIN, 1]. The real
+    firmware's step and limits are unknown: this only shows the effect on screen.
+    """
+
+    TURN_STEP, TURN_MIN = 0.7, 0.1
 
     def __init__(self, speed_px_s: float = 140.0, turn_deg_s: float = 180.0):
         self.speed = speed_px_s
         self.turn = turn_deg_s
+        self.turn_factor = 1.0
         self.reset()
+
+    def command(self, cmd: str):
+        if cmd == SPEED_DOWN_CMD:
+            self.turn_factor = max(self.TURN_MIN, self.turn_factor * self.TURN_STEP)
+        elif cmd == SPEED_UP_CMD:
+            self.turn_factor = min(1.0, self.turn_factor / self.TURN_STEP)
 
     def reset(self, x: float = 0.0, y: float = 0.0, heading_deg: float = -90.0):
         self.x, self.y, self.heading = x, y, heading_deg    # -90 = up the screen
@@ -80,6 +94,6 @@ class SimCar:
             if math.hypot(self.x - self.trail[-1][0], self.y - self.trail[-1][1]) > 4:
                 self.trail.append((self.x, self.y))
         elif action == "left":
-            self.heading -= self.turn * dt
+            self.heading -= self.turn * self.turn_factor * dt
         elif action == "right":
-            self.heading += self.turn * dt
+            self.heading += self.turn * self.turn_factor * dt

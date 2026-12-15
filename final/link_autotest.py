@@ -13,6 +13,9 @@ Checks (exit code 0 only if all pass):
   4 reconnect          : link back by itself, three STOPs sent, status 'info', still DISARMED
   5 write error in step: the step's STOP fails -> LOST at once, DISARMED
   6 close()            : True on a healthy link, False on a silent one (STOP not confirmed)
+  7 turning speed (turn_speed_down 3, reset_up 5): after the connect and after every reconnect
+                         exactly '7' x 5 then '8' x 3, all before the program can arm; none while
+                         driving; 0.05 s steps ('3' then '0' 0.05 s later, no heartbeat between)
 """
 
 import argparse
@@ -47,6 +50,66 @@ def wait_for(cond, timeout_s: float) -> float:
             return time.time() - t0
         time.sleep(0.02)
     return -1.0
+
+
+def speed_checks(prof, check):
+    """Scenario 7: turning-speed setup on connect / reconnect, short steps."""
+    up, down = 5, 3
+    want = ["7"] * up + ["8"] * down
+    car = CarLink(mock=True, heartbeat_s=0.3, timeout_s=1.0, reconnect_s=0.5, verbose=False,
+                  speed_down=down, reset_up=up)
+    first = [c for _, c in car.tx_log[:len(want) + 1]]
+    check("7 connect: 7x5 8x3", first == want + ["0"] and car.usable, f"first sent {''.join(first)}")
+    step_s = {"forward": 0.05, "left": 0.05, "right": 0.05}
+    drv = StepDriver(car, step_s, settle_s=0.05)
+    ctrl = HybridController(FakeSource(), {**prof, "step_s": step_s}, drv,
+                            LOG_DIR / f"link_autotest_speed_{time.strftime('%Y%m%d_%H%M%S')}.csv")
+    ctrl.can_arm = lambda: car.usable
+    car.on_lost.append(ctrl.link_lost)
+    sent0 = dict(car.speed_sent)
+    try:
+        # short steps while armed: no speed commands, no heartbeat inside the step
+        check("7 arm after setup", ctrl.set_armed(True))
+        gaps, extra = [], []
+        for lb in ("left", "right", "left", "forward"):
+            n0 = len(car.tx_log)
+            drv.execute(lb)
+            time.sleep(0.2)
+            seq = car.tx_log[n0:]
+            cmds = [c for _, c in seq]
+            if len(cmds) >= 2 and cmds[1] == "0":
+                gaps.append(seq[1][0] - seq[0][0])
+            else:
+                extra.append("".join(cmds))
+        check("7 steps 0.05 s", not extra and all(0.04 <= g <= 0.12 for g in gaps) and car.connected,
+              "gaps " + ", ".join(f"{g:.3f}" for g in gaps) + (f"  odd: {extra}" if extra else ""))
+        check("7 none while driving", car.speed_sent == sent0, f"sent {car.speed_sent} (before {sent0})")
+        # reconnect twice: each time the full setup, before arming is possible
+        for k in (1, 2):
+            t_fail = time.time()
+            car.mock_fail("write", down_s=1.0)
+            car.send_command("0", force=True)                        # write error -> lost
+            n0 = len(car.tx_log)
+            t_arm = None
+            t_end = time.time() + 6.0
+            while time.time() < t_end and t_arm is None:
+                if ctrl.set_armed(True):                              # try to arm as fast as possible
+                    t_arm = time.time()
+                time.sleep(0.005)
+            seq = car.tx_log[n0:]
+            cmds = [c for _, c in seq]
+            setup = [c for c in cmds if c in ("7", "8")]
+            last_speed_t = max((t for t, c in seq if c in ("7", "8")), default=None)
+            ok = cmds[:3] == ["0", "0", "0"] and setup == want and t_arm is not None and \
+                last_speed_t is not None and last_speed_t < t_arm
+            check(f"7 reconnect {k}: 7x5 8x3", ok,
+                  f"sent {''.join(cmds[:12])}; armed {t_arm - last_speed_t if ok else float('nan'):+.2f} s after the "
+                  f"last speed command, {t_arm - t_fail if t_arm else float('nan'):.1f} s after the fault")
+            ctrl.set_armed(False)
+        check("7 totals", car.speed_sent == {"7": 3 * up, "8": 3 * down}, f"{car.speed_sent}")
+    finally:
+        ctrl.close()
+        car.close()
 
 
 def main():
@@ -144,6 +207,8 @@ def main():
     finally:
         ctrl.close()
         car._running = False
+
+    speed_checks(prof, check)
 
     if args.screenshot and shots:
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")

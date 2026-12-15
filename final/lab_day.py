@@ -26,7 +26,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # allow `python final/lab_day.py`
 
-from final.config import CAR_NAME, LOG_DIR, RECORDING_DIR, load_profile, ordered_freqs  # noqa: E402
+from final.config import CAR_NAME, LOG_DIR, RECORDING_DIR, load_profile, ordered_freqs, turn_settings  # noqa: E402
 from final.hybrid import turns_by  # noqa: E402
 from final.record_session import build_plan  # noqa: E402
 
@@ -407,6 +407,7 @@ def main():
         TITLES.update(record="錄製＋校正（咬牙組合，約 2.5 分鐘）", calibrate="校正（用既有混合式錄製重算）")
     print(f"[lab_day] 操作人 {args.subject}；步驟：" + " -> ".join(TITLES[s] for s in todo))
     print("每步開始前：Enter = 執行、s = 跳過、q = 離開。")
+    print("[lab_day] 目前轉彎設定（profile；調整用 step_test）：" + turn_settings(load_profile(args.subject)))
     ctx = {}
     try:
         for step in todo:
