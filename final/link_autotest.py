@@ -16,6 +16,15 @@ Checks (exit code 0 only if all pass):
   7 turning speed (turn_speed_down 3, reset_up 5): after the connect and after every reconnect
                          exactly '7' x 5 then '8' x 3, all before the program can arm; none while
                          driving; 0.05 s steps ('3' then '0' 0.05 s later, no heartbeat between)
+  8 reopen keeps failing: after bt_reset_after (3) failed rounds the Bluetooth reset runs once
+                         (mock), then the link comes back by itself
+  9 reset fails         : status 'manual' (big prompt), not usable; a manual reconnect (mock: link
+                         back) is picked up automatically, prompt gone; --bt-reset off: prompt
+                         after 3 rounds, no reset
+ 10 no echo             : the car never answers -> not usable, status 'noecho', arming refused;
+                         with allow_no_echo usable, status 'warn'
+ 11 link log            : carlink CSV has connect / lost / reopen_try / reopen_fail / bt_reset /
+                         manual_needed / reconnected / status rows
 """
 
 import argparse
@@ -110,6 +119,106 @@ def speed_checks(prof, check):
     finally:
         ctrl.close()
         car.close()
+
+
+def reconnect_checks(prof, check):
+    """Scenarios 8-11 (task 16): Bluetooth reset, manual reconnect, no echo, link log."""
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    kw = dict(mock=True, heartbeat_s=0.2, timeout_s=0.6, reconnect_s=0.2, reopen_delay_s=0.2,
+              bt_reset_after=3, verbose=False)
+    logs = []
+
+    # 8 reopen fails 3 rounds -> bt_reset (mock ok) -> back
+    log8 = LOG_DIR / f"carlink_autotest8_{stamp}.csv"
+    logs.append(log8)
+    car = CarLink(log_path=log8, **kw)
+    try:
+        time.sleep(0.5)
+        t_fail = time.time()
+        car.mock_fail("silent", down_s=60.0)              # would stay down for a minute without the reset
+        dt = wait_for(lambda: (car.reconnected_t or 0) > t_fail, 6.0)
+        resets = car.bt_resets
+        check("8 bt_reset -> back", dt >= 0 and len(resets) == 1 and resets[0][1] and car.usable,
+              f"back after {dt:.1f} s, {car.attempts} rounds, bt_resets={[(ok, d) for _, ok, d in resets]}")
+        check("8 reset once/outage", car.attempts == 3, f"attempts={car.attempts} (reset after round 3)")
+    finally:
+        car.close()
+
+    # 9 bt_reset fails -> manual prompt -> manual reconnect picked up
+    log9 = LOG_DIR / f"carlink_autotest9_{stamp}.csv"
+    logs.append(log9)
+    car = CarLink(log_path=log9, **kw)
+    car.mock_bt_reset_ok = False
+    ctrl = HybridController(FakeSource(), prof, StepDriver(car, prof["step_s"], prof["settle_s"]),
+                            LOG_DIR / f"link_autotest_manual_{stamp}.csv")
+    ctrl.can_arm = lambda: car.usable
+    car.on_lost.append(ctrl.link_lost)
+    car.on_reconnect.append(ctrl.link_back)
+    try:
+        time.sleep(0.5)
+        t_fail = time.time()
+        car.mock_fail("silent", down_s=60.0)
+        dt = wait_for(lambda: car.manual_needed, 6.0)
+        lvl, txt = car.status()
+        dl, dtxt = car.detail_line()
+        check("9 manual prompt", dt >= 0 and lvl == "manual" and not car.usable,
+              f"after {time.time() - t_fail:.1f} s: {lvl} / {dtxt}")
+        check("9 arm refused", ctrl.set_armed(True) is False)
+        time.sleep(0.6)                                    # keeps trying while waiting for the person
+        n = car.attempts
+        car.mock_down_until = 0.0                          # "reconnected in Windows settings"
+        t_man = time.time()
+        dt = wait_for(lambda: (car.reconnected_t or 0) > t_man, 3.0)
+        lvl, _ = car.status()
+        check("9 manual -> auto pick", dt >= 0 and not car.manual_needed and lvl == "info" and car.usable,
+              f"picked up {dt:.2f} s after the manual reconnect (rounds before {n}), status={lvl}")
+    finally:
+        ctrl.close()
+        car.close()
+
+    car = CarLink(bt_reset="off", **kw)                    # --bt-reset off: straight to the prompt
+    try:
+        time.sleep(0.3)
+        car.mock_fail("silent", down_s=60.0)
+        dt = wait_for(lambda: car.manual_needed, 5.0)
+        check("9 --bt-reset off", dt >= 0 and not car.bt_resets and car.attempts == 3,
+              f"manual after {car.attempts} rounds, bt_resets={len(car.bt_resets)}")
+    finally:
+        car.close()
+
+    # 10 no echo
+    log10 = LOG_DIR / f"carlink_autotest10_{stamp}.csv"
+    logs.append(log10)
+    car = CarLink(log_path=log10, mock_echo=False, **kw)
+    ctrl = HybridController(FakeSource(), prof, StepDriver(car, prof["step_s"], prof["settle_s"]),
+                            LOG_DIR / f"link_autotest_noecho_{stamp}.csv")
+    ctrl.can_arm = lambda: car.usable
+    try:
+        time.sleep(0.5)
+        lvl, _ = car.status()
+        check("10 no echo blocks", not car.usable and lvl == "noecho" and ctrl.set_armed(True) is False,
+              f"usable={car.usable} status={lvl} detail={car.detail_line()[1]!r}")
+    finally:
+        ctrl.close()
+        car.close()
+    car = CarLink(mock_echo=False, allow_no_echo=True, **kw)
+    try:
+        lvl, _ = car.status()
+        check("10 --allow-no-echo", car.usable and lvl == "warn", f"usable={car.usable} status={lvl}")
+    finally:
+        car.close()
+
+    # 11 link log contents
+    import csv
+    ev = {}
+    for f in logs:
+        with open(f, encoding="utf-8") as fh:
+            ev[f.name] = {r["event"] for r in csv.DictReader(fh)}
+    need8 = {"connect", "status", "lost", "reopen_try", "reopen_fail", "bt_reset", "reconnected"}
+    need9 = need8 | {"manual_needed"}
+    miss8, miss9 = need8 - ev[log8.name], need9 - ev[log9.name]
+    check("11 link log events", not miss8 and not miss9 and "connect" in ev[log10.name],
+          f"missing 8:{sorted(miss8)} 9:{sorted(miss9)}  ({log8.name})")
 
 
 def main():
@@ -209,6 +318,7 @@ def main():
         car._running = False
 
     speed_checks(prof, check)
+    reconnect_checks(prof, check)
 
     if args.screenshot and shots:
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")

@@ -80,20 +80,50 @@ def focus_hint(screen):
 
 
 _banner_text = None
-_BANNER = {"lost": (RED, WHITE), "warn": (YELLOW, BLACK), "info": (GREEN, BLACK)}
+_big_text = None
+_line_text = None
+_next_beep = 0.0
+_BANNER = {"lost": (RED, WHITE), "manual": (RED, WHITE), "noecho": (RED, WHITE), "warn": (YELLOW, BLACK),
+           "info": (GREEN, BLACK)}
+_LINE = {"ok": GREY, "warn": YELLOW, "lost": RED}
 
 
 def link_banner(screen, link) -> None:
-    """Car link state (final/car_link.CarLink.status) as a banner near the top: red when the
-    link is lost, yellow when the car never answers, green right after a reconnect."""
-    global _banner_text
+    """Car link state (final/car_link.CarLink.status / detail_line), drawn every frame:
+    a banner near the top (red: link lost / no echo = cannot arm; yellow: no echo but allowed;
+    green: just reconnected), a large red box when a manual reconnect in Windows is needed,
+    a beep every 2 s while the link is down, and an always-on line in the top-right corner:
+    seconds since the car last answered, reconnect rounds, last error."""
+    global _banner_text, _big_text, _line_text, _next_beep
+    w, h = screen.get_size()
+    if _banner_text is None:
+        _banner_text = Text(max(22, h // 22), mono=False, zh=True)
+        _big_text = Text(max(30, h // 12), mono=False, zh=True)
+        _line_text = Text(max(14, h // 46), mono=False, zh=True)
     level, msg = link.status()
+    if hasattr(link, "detail_line"):
+        lv, line = link.detail_line()
+        _line_text.draw(screen, line, (w - 10, 10), _LINE.get(lv, GREY), "topright")
+    if level in ("lost", "manual") and time.time() >= _next_beep:
+        _next_beep = time.time() + 2.0
+        beep(660.0, 0.3)
     if level not in _BANNER:
         return
-    if _banner_text is None:
-        _banner_text = Text(max(22, screen.get_height() // 22), mono=False, zh=True)
     bg, fg = _BANNER[level]
-    pos = (screen.get_width() // 2, int(screen.get_height() * 0.08))
+    if level == "manual":                                   # big, centre of the screen
+        lines = [msg.split("  (")[0], "手動連回後程式會自己接上（不用重開）", "MANUAL RECONNECT NEEDED"]
+        y = int(h * 0.35)
+        rects = []
+        for s in lines:
+            rects.append(_big_text.draw(screen, s, (w // 2, y), fg, "midtop"))
+            y = rects[-1].bottom + 10
+        box = rects[0].unionall(rects[1:]).inflate(60, 40)
+        pygame.draw.rect(screen, bg, box)
+        y = int(h * 0.35)
+        for s in lines:
+            y = _big_text.draw(screen, s, (w // 2, y), fg, "midtop").bottom + 10
+        return
+    pos = (w // 2, int(h * 0.08))
     r = _banner_text.draw(screen, msg, pos, fg, "midtop")
     pygame.draw.rect(screen, bg, r.inflate(40, 16))
     _banner_text.draw(screen, msg, pos, fg, "midtop")

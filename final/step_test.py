@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from final.car_driver import StepDriver  # noqa: E402
 from final.car_link import CarLink, speed_kwargs  # noqa: E402
-from final.config import CAR_NAME, SPEED_DOWN_CMD, SPEED_UP_CMD, load_profile, save_profile, \
+from final.config import CAR_NAME, LOG_DIR, SPEED_DOWN_CMD, SPEED_UP_CMD, load_profile, save_profile, \
     turn_settings  # noqa: E402
 
 KEY = {"w": "forward", "a": "left", "d": "right"}
@@ -39,6 +39,10 @@ def main():
     p.add_argument("--profile", default="default")
     p.add_argument("--port", default=None)
     p.add_argument("--car-name", default=CAR_NAME)
+    p.add_argument("--allow-no-echo", action="store_true",
+                   help="Allow arming although the car never answered (a lost link then cannot be detected)")
+    p.add_argument("--bt-reset", choices=("auto", "off"), default="auto",
+                   help="auto (default): after 3 failed reconnect rounds turn Windows Bluetooth off and on")
     p.add_argument("--mock-car", action="store_true")
     args = p.parse_args()
 
@@ -47,7 +51,11 @@ def main():
     print("[TIP] Before changing anything: note how far ONE turn goes now (e.g. a x4, measure the angle). "
           "Target: about 1/4 of it.")
     sk = speed_kwargs(prof)
-    car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name, **sk)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    car_log = LOG_DIR / f"carlink_steptest_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+    car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name, **sk, log_path=car_log,
+                  allow_no_echo=args.allow_no_echo, bt_reset=args.bt_reset)
+    print(f"[INFO] Car link log: {car_log}")
     car.stop()
     drv = StepDriver(car, prof["step_s"], settle_s=0.0)
     down = sk["speed_down"]                    # total '8' minus '7' since the known start (reset_up)
@@ -64,6 +72,8 @@ def main():
                 prof.setdefault("car", {})["turn_speed_down"] = down
                 print(f"  saved step_s and car.turn_speed_down {down} -> "
                       f"{save_profile(prof, prof['name'] if args.profile == 'default' else args.profile)}")
+            elif cmd in KEY and not car.usable:
+                print("  [WARN] car link not usable: " + car.status()[1] + "  |  " + car.detail_line()[1])
             elif cmd in KEY:
                 drv.execute(KEY[cmd])
                 time.sleep(drv.step_s[KEY[cmd]] + 0.1)

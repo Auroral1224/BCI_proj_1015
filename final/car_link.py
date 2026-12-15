@@ -22,16 +22,29 @@ character (BT.println), which this class uses as a heartbeat:
     speed_down, 0.1 s apart. Never while driving (only right after a connect, the car stopped).
 
 A car that never echoed (handshake failed at start) can only be watched through write
-errors; status() reports that so the screen can warn.
+errors: usable stays False (the programs cannot arm) unless allow_no_echo (--allow-no-echo).
+
+Reconnecting (12/15): after a lost link the port is closed and the first reopen waits
+reopen_delay_s (1 s, Windows must let go of the old RFCOMM link); a port open may take up to
+open_timeout_s (8 s) and the probe is tried 3 times. After bt_reset_after (3) failed rounds,
+bt_reset "auto" turns the Windows Bluetooth radio off and on (WinRT Windows.Devices.Radios,
+no admin rights needed; the Cygnus receiver is an FTDI USB serial port, not Bluetooth). If
+the link is still down after that, status() asks for a manual reconnect in Windows' Bluetooth
+settings; the rounds go on, so a manual reconnect is picked up without restarting.
+Every event (connect / probe / lost / reopen_try / reopen_fail + error / reconnected /
+bt_reset / speed_setup) and a status row every second go to log_path (CSV), if given.
 
 core/car_serial.py is the teammates' module and is not modified: only its port ranking
 and handshake helpers are reused.
 """
 
+import csv
+import ctypes
 import re
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from core import CarController
@@ -97,6 +110,50 @@ def scan_ports() -> List[str]:
     return [p.device for p in CarController.get_auto_port_candidates() if not excluded(p)]
 
 
+# WinRT radio switch (PowerShell 5.1, normal user rights). Prints "<access> <state before> <state after>".
+_RADIO_PS = r"""Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and
+  $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function W($op, [Type]$t) { $k = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $k.Wait(-1) | Out-Null; $k.Result }
+[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+$acc = W ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
+$bt = (W ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])) |
+  Where-Object { $_.Kind -eq 'Bluetooth' } | Select-Object -First 1
+if ($bt -eq $null) { Write-Output "$acc none none"; exit }
+$before = $bt.State
+$r = W ($bt.SetStateAsync('Off')) ([Windows.Devices.Radios.RadioAccessStatus])
+Start-Sleep -Milliseconds OFF_MS
+$r2 = W ($bt.SetStateAsync('On')) ([Windows.Devices.Radios.RadioAccessStatus])
+$t0 = Get-Date
+while ($bt.State -ne 'On' -and ((Get-Date) - $t0).TotalSeconds -lt 5) { Start-Sleep -Milliseconds 100 }
+Write-Output "$acc/$r/$r2 $before $($bt.State)"
+"""
+
+
+def is_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def bt_radio_cycle(off_s: float = 2.0, timeout_s: float = 25.0) -> Tuple[bool, str]:
+    """Turn the Windows Bluetooth radio off, wait off_s, turn it on (WinRT; no admin needed).
+    Returns (ok, detail). Never raises."""
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                            _RADIO_PS.replace("OFF_MS", str(int(off_s * 1000)))],
+                           capture_output=True, timeout=timeout_s, encoding="utf-8", errors="replace")
+    except Exception as e:
+        return False, f"powershell failed: {e}"
+    out = (r.stdout or "").strip().splitlines()
+    line = out[-1] if out else ""
+    err = (r.stderr or "").strip().splitlines()
+    parts = line.split()
+    ok = len(parts) == 3 and parts[0].startswith("Allowed") and parts[2] == "On"
+    return ok, line or ("error: " + (err[-1] if err else f"exit {r.returncode}"))
+
+
 def speed_kwargs(prof: dict) -> dict:
     """CarLink keyword arguments for the profile's turning speed (profile "car" section)."""
     car = prof.get("car", {})
@@ -108,7 +165,10 @@ class CarLink:
     def __init__(self, port: Optional[str] = None, mock: bool = False, car_name: Optional[str] = None,
                  heartbeat_s: float = 0.5, timeout_s: float = 2.0, reconnect_s: float = 2.0,
                  baudrate: int = 9600, verbose: bool = True, speed_down: int = 0, reset_up: int = 0,
-                 on_tx: Optional[Callable[[str], None]] = None, setup_gap_s: float = 0.1):
+                 on_tx: Optional[Callable[[str], None]] = None, setup_gap_s: float = 0.1,
+                 log_path: Optional[Path] = None, allow_no_echo: bool = False, bt_reset: str = "auto",
+                 reopen_delay_s: float = 1.0, open_timeout_s: float = 8.0, probe_tries: int = 3,
+                 bt_reset_after: int = 3, mock_echo: bool = True):
         self.mock = mock
         self.port = port
         self.car_name = car_name
@@ -140,8 +200,34 @@ class CarLink:
         self.on_tx: List[Callable[[str], None]] = [on_tx] if on_tx else []   # every command written
         self.speed_sent = {SPEED_UP_CMD: 0, SPEED_DOWN_CMD: 0}               # every '7' / '8' written (logs)
         self.setup_note = ""                         # e.g. "speed 7x5 8x3" after the last setup
+        self.allow_no_echo = allow_no_echo
+        self.bt_reset_mode = bt_reset                # "auto" | "off"
+        self.reopen_delay_s, self.open_timeout_s, self.probe_tries = reopen_delay_s, open_timeout_s, probe_tries
+        self.bt_reset_after = bt_reset_after
+        self.attempts = 0                            # reconnect rounds since the link was lost
+        self.failed_rounds = 0                       # consecutive failed rounds (reset by a bt_reset)
+        self.bt_resets: List[Tuple[float, bool, str]] = []
+        self.bt_reset_done = False                   # this outage
+        self.manual_needed = False                   # bt_reset did not help: ask for a manual reconnect
+        self.last_error = ""
+        self.mock_bt_reset_ok = True                 # mock: the simulated bt_reset brings the link back
+        self._log_lock = threading.Lock()
+        self._log_f = None
+        self._log = None
+        if log_path is not None:
+            try:
+                Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+                self._log_f = open(log_path, "w", newline="", encoding="utf-8", buffering=1)
+                self._log = csv.writer(self._log_f)
+                self._log.writerow(["time", "clock", "event", "port", "since_reply_s", "detail"])
+            except OSError as e:
+                self._say(f"[CAR] cannot write the link log {log_path}: {e}", red=True)
+        self.log_path = log_path
+        self.mock_echo = mock_echo
         if mock:
-            self.port, self.connected, self.ever_connected, self.echo_seen = "MOCK", True, True, True
+            self.port, self.connected, self.ever_connected, self.echo_seen = "MOCK", True, True, mock_echo
+            self.last_rx = time.time() if mock_echo else 0.0
+            self._event("connect", "mock" + ("" if mock_echo else " (no echo)"))
             self._speed_setup()
         else:
             self._initial_connect()
@@ -154,19 +240,65 @@ class CarLink:
             print(("\033[91m" + msg + "\033[0m") if red else msg, flush=True)
 
     def _event(self, kind: str, detail: str = ""):
-        self.events.append((time.time(), kind, detail))
+        now = time.time()
+        self.events.append((now, kind, detail))
+        if self._log is not None:
+            since = f"{now - self.last_rx:.2f}" if self.last_rx else ""
+            with self._log_lock:
+                try:
+                    self._log.writerow([f"{now:.3f}", time.strftime("%H:%M:%S", time.localtime(now)), kind,
+                                        self.port or "", since, detail])
+                except Exception:
+                    pass
+
+    def since_reply(self) -> Optional[float]:
+        """Seconds since the car last answered (None = never)."""
+        return time.time() - self.last_rx if self.last_rx else None
 
     # ------------------------------------------------------------- connect
+    def _open_port(self, dev: str):
+        """serial.Serial(dev) in a helper thread, given up after open_timeout_s (a Bluetooth COM port
+        blocks in open() while Windows builds the RFCOMM link). Returns (ser or None, error text)."""
+        box = {}
+
+        def work():
+            try:
+                box["ser"] = serial.Serial(dev, self.baudrate, timeout=0.6, write_timeout=0.6)
+            except Exception as e:
+                box["err"] = f"{type(e).__name__}: {e}"
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        th.join(self.open_timeout_s)
+        if th.is_alive():
+            return None, f"open timed out after {self.open_timeout_s:g} s"
+        return box.get("ser"), box.get("err", "")
+
     def _open(self, dev: str, need_echo: bool) -> bool:
-        """Open `dev` and probe it with '0'. Keeps it if it echoes (or opens, when need_echo is False)."""
-        try:
-            ser = serial.Serial(dev, self.baudrate, timeout=0.6, write_timeout=0.6)
-            time.sleep(0.15)                          # RFCOMM link settling (as core)
-        except Exception as e:
-            self._say(f"[CAR] cannot open {dev}: {e}")
+        """Open `dev` and probe it with '0' (probe_tries times). Keeps it if it echoes (or opens, when
+        need_echo is False)."""
+        self._event("reopen_try" if self.ever_connected else "open_try", dev)
+        t0 = time.time()
+        ser, err = self._open_port(dev)
+        if ser is None:
+            self.last_error = f"{dev}: {err}"
+            self._event("reopen_fail" if self.ever_connected else "open_fail", f"{dev}: {err}")
+            self._say(f"[CAR] cannot open {dev}: {err}")
             return False
-        ok, resp = CarController._probe_handshake(ser)
+        time.sleep(0.15)                              # RFCOMM link settling (as core)
+        ok, resp = False, b""
+        for k in range(max(1, self.probe_tries)):
+            try:
+                ok, resp = CarController._probe_handshake(ser)
+            except Exception as e:
+                ok, resp = False, f"{type(e).__name__}: {e}".encode()
+            if ok:
+                break
+        self._event("probe", f"{dev}: " + (f"echo {resp!r}" if ok else f"no echo after {k + 1} tries")
+                    + f" ({time.time() - t0:.1f} s)")
         if not ok and need_echo:
+            self.last_error = f"{dev}: opened, no echo"
+            self._event("reopen_fail" if self.ever_connected else "open_fail", f"{dev}: opened but no echo")
             self._say(f"[CAR] {dev} opened but no echo")
             try:
                 ser.close()
@@ -211,10 +343,11 @@ class CarLink:
             # a port given explicitly (or found by name) is used even without echo, as core does;
             # scanned ports must answer (a scan must not latch onto some other device)
             if self._open(dev, need_echo=(how == "scan")):
-                self._event("connected", dev)
+                self._event("connect", f"{dev} ({how})" + ("" if self.echo_seen else " NO ECHO"))
                 self._speed_setup()
                 return
         self.lost_reason = "car not found"
+        self._event("not_found", self.last_error)
         self._say("[CAR] no car found - will keep trying (pair / power on the car)", red=True)
 
     def _speed_setup(self) -> bool:
@@ -240,17 +373,48 @@ class CarLink:
         return n[SPEED_UP_CMD] == self.reset_up and n[SPEED_DOWN_CMD] == self.speed_down
 
     def _reconnect(self) -> bool:
+        """One round over the candidate ports."""
         if self.mock:
+            self._event("reopen_try", "MOCK")
             if time.time() < self.mock_down_until:
+                self.last_error = "mock: link still down"
+                self._event("reopen_fail", self.last_error)
                 return False
             with self.io:
                 self.mock_fault, self.connected = None, True
+                self.last_rx = time.time() if self.echo_seen else self.last_rx
             return True
-        for dev, how in self._candidates():
+        cands = self._candidates()
+        if not cands:
+            self.last_error = "no COM port (Bluetooth off / car not paired?)"
+            self._event("reopen_fail", self.last_error)
+        for dev, how in cands:
             need = self.echo_seen or how == "scan"
             if self._open(dev, need_echo=need):
                 return True
         return False
+
+    def _bt_reset(self) -> bool:
+        """Windows Bluetooth radio off / on. Mock: simulated (mock_bt_reset_ok)."""
+        t0 = time.time()
+        if self.mock:
+            ok, detail = self.mock_bt_reset_ok, "mock radio cycle"
+            if ok:
+                self.mock_down_until = 0.0
+        else:
+            self._say("[CAR] reconnect keeps failing: turning Windows Bluetooth off and on ...", red=True)
+            ok, detail = bt_radio_cycle()
+            if not ok:
+                detail += "; device disable/enable (pnputil) needs admin rights" + ("" if is_admin() else
+                                                                                   " - not admin, skipped")
+            else:
+                time.sleep(1.5)                       # let the SPP COM ports come back
+            self._mac = None                          # look the car's port up again
+        dt = time.time() - t0
+        self.bt_resets.append((time.time(), ok, detail))
+        self._event("bt_reset", f"{'ok' if ok else 'FAILED'} in {dt:.1f} s: {detail}")
+        self._say(f"[CAR] bt_reset {'ok' if ok else 'FAILED'} ({dt:.1f} s): {detail}", red=not ok)
+        return ok
 
     # ------------------------------------------------------------- serial I/O
     def _write(self, cmd: str) -> bool:
@@ -275,7 +439,7 @@ class CarLink:
                 # are not required to echo (a step always ends with '0' within step_s, which is then timed)
                 if cmd == "0" and self.pending_since is None:
                     self.pending_since = now
-                if self.mock and self.mock_fault != "silent":
+                if self.mock and self.mock_fault != "silent" and self.mock_echo:
                     self.last_rx, self.pending_since = now, None
         if err is not None:
             self._lost(f"write error: {err}")
@@ -311,6 +475,8 @@ class CarLink:
                 return
             self.connected = False
             self.lost_t, self.lost_reason = time.time(), reason
+            self.attempts = self.failed_rounds = 0
+            self.bt_reset_done = self.manual_needed = False
             self.pending_since = None
             ser, self.ser = self.ser, None
         if ser is not None:
@@ -330,8 +496,15 @@ class CarLink:
     # ------------------------------------------------------------- watchdog
     def _loop(self):
         next_try = 0.0
+        next_status = 0.0
         while self._running:
             now = time.time()
+            if now >= next_status:                    # one status row per second in the link log
+                next_status = now + 1.0
+                s = self.since_reply()
+                self._event("status", ("up" if self.connected else "DOWN") + f" last_cmd={self.last_command}"
+                            + (f" attempts={self.attempts}" if not self.connected else "")
+                            + ("" if s is None else f" since_reply={s:.1f}"))
             if self.connected:
                 self._read()
                 idle = self.last_command in (None, "0")
@@ -341,16 +514,41 @@ class CarLink:
                         time.time() - self.pending_since > self.timeout_s:
                     self._lost(f"no reply for {self.timeout_s:g} s")
             elif self.ever_connected or not self.mock:
+                if self.lost_t is not None:           # Windows needs a moment to let go of the old link
+                    next_try = max(next_try, self.lost_t + self.reopen_delay_s)
                 if now >= next_try:
                     self._reconnecting = True
-                    if self._reconnect():
+                    self.attempts += 1
+                    ok = self._reconnect()
+                    if not ok:
+                        self.failed_rounds += 1
+                        if self.failed_rounds >= self.bt_reset_after:
+                            if self.bt_reset_mode == "auto" and not self.bt_reset_done:
+                                self.bt_reset_done = True
+                                self.failed_rounds = 0
+                                if self._bt_reset():
+                                    ok = self._reconnect()
+                                    if not ok:
+                                        self.failed_rounds += 1
+                                else:                 # the reset itself failed: ask the person now
+                                    self.failed_rounds = self.bt_reset_after
+                            reset_used = self.bt_reset_done or self.bt_reset_mode != "auto"
+                            if reset_used and self.failed_rounds >= self.bt_reset_after \
+                                    and not self.manual_needed:
+                                self.manual_needed = True
+                                self._event("manual_needed", self.last_error)
+                                self._say(f"[CAR] please reconnect {self.car_name or 'the car'} in Windows "
+                                          "Bluetooth settings (the program keeps trying)", red=True)
+                    if ok:
+                        self.manual_needed = False
                         for _ in range(3):
                             self._write("0")
                             time.sleep(0.05)
                         self.last_command = "0"
                         self._speed_setup()
                         self.reconnected_t = time.time()
-                        self._event("reconnected", self.port or "")
+                        self._event("reconnected", f"{self.port} after {self.attempts} rounds, "
+                                    f"{self.reconnected_t - (self.lost_t or self.reconnected_t):.1f} s")
                         self._say(f"[CAR] reconnected {self.port} - still DISARMED, arm again to drive")
                         for cb in list(self.on_reconnect):
                             try:
@@ -363,8 +561,9 @@ class CarLink:
 
     @property
     def usable(self) -> bool:
-        """Connected and not in the middle of a reconnect / speed setup: the programs may arm only then."""
-        return self.connected and not self._reconnecting
+        """Connected, not in the middle of a reconnect / speed setup, and the car has answered (or
+        allow_no_echo): the programs may arm only then."""
+        return self.connected and not self._reconnecting and (self.echo_seen or self.allow_no_echo)
 
     # ------------------------------------------------------------- CarController API
     def send_command(self, cmd: str, force: bool = False) -> bool:
@@ -407,21 +606,43 @@ class CarLink:
         self._event("closed", "stop confirmed" if confirmed else "STOP NOT CONFIRMED")
         if not confirmed:
             self._say("STOP 未確認：請關車子電源  (STOP NOT CONFIRMED - TURN THE CAR OFF)", red=True)
+        with self._log_lock:
+            if self._log_f is not None:
+                try:
+                    self._log_f.close()
+                except Exception:
+                    pass
+                self._log, self._log_f = None, None
         return confirmed
 
     # ------------------------------------------------------------- display / mock
     def status(self) -> Tuple[str, str]:
-        """(level, text) for the screen: level ok / info / warn / lost."""
+        """(level, text) for the screen: level ok / info / warn / noecho / lost / manual."""
         now = time.time()
         if not self.connected:
+            if self.manual_needed:
+                return "manual", f"請到 Windows 藍牙設定重新連線 {self.car_name or '車子'}  (RECONNECT IN WINDOWS SETTINGS)"
             if self.ever_connected:
                 return "lost", "車子斷線！請關車子電源  (CAR LINK LOST - TURN THE CAR OFF)"
             return "lost", "找不到車子（配對、開電源）  (NO CAR CONNECTED)"
         if self.reconnected_t and now - self.reconnected_t < 6.0:
             return "info", f"已重新連線 {self.port}，按 SPACE 重新啟動  (RECONNECTED {self.port})"
         if not self.echo_seen:
-            return "warn", f"車子沒有回應：無法偵測斷線  (NO ECHO FROM {self.port})"
+            if self.allow_no_echo:
+                return "warn", f"車子沒有回應：無法偵測斷線  (NO ECHO FROM {self.port})"
+            return "noecho", f"車子沒有回應：無法偵測斷線，不能啟動  (NO ECHO FROM {self.port} - CANNOT ARM)"
         return "ok", f"car {self.port}"
+
+    def detail_line(self) -> Tuple[str, str]:
+        """(level, text) for the always-on status line: last reply age, reconnect attempts, last error."""
+        s = self.since_reply()
+        age = "從未回應" if s is None else f"{s:4.1f} 秒前"
+        if not self.connected:
+            extra = f"  重連第 {self.attempts} 輪" + (f"  錯誤：{self.last_error[:60]}" if self.last_error else "")
+            if self.bt_resets:
+                extra += f"  藍牙重設 {'成功' if self.bt_resets[-1][1] else '失敗'}"
+            return "lost", f"車子最後回應 {age}{extra}"
+        return ("warn" if s is None or s > 1.0 else "ok"), f"車子最後回應 {age}  ({self.port})"
 
     def mock_fail(self, kind: str = "write", down_s: float = 4.0):
         """Mock only: break the link ('write' = next write raises, 'silent' = no echo); reconnect after down_s."""

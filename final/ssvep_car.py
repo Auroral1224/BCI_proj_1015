@@ -140,6 +140,10 @@ def main():
     p.add_argument("--profile", default="default", help="Operator profile name (final/profiles/<name>.json)")
     p.add_argument("--port", default=None, help="Car serial port, e.g. COM7 (default: find --car-name, then scan)")
     p.add_argument("--car-name", default=CAR_NAME, help=f"Bluetooth name of the car (default {CAR_NAME})")
+    p.add_argument("--allow-no-echo", action="store_true",
+                   help="Allow arming although the car never answered (a lost link then cannot be detected)")
+    p.add_argument("--bt-reset", choices=("auto", "off"), default="auto",
+                   help="auto (default): after 3 failed reconnect rounds turn Windows Bluetooth off and on")
     p.add_argument("--stream", default=None, help="LSL stream name keyword, e.g. Cygnus")
     p.add_argument("--mock-eeg", action="store_true", help="Synthetic EEG (gaze simulated with A/W/D/S keys)")
     p.add_argument("--mock-car", action="store_true", help="No car: drive the on-screen simulated car")
@@ -156,13 +160,17 @@ def main():
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
     print("[INFO] " + turn_settings(prof))
     sim = SimCar() if (args.mock_car or args.sim) else None
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    car_log = LOG_DIR / f"carlink_{prof['name']}_{stamp}.csv"
     car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name, **speed_kwargs(prof),
-                  on_tx=sim.command if sim else None)
+                  on_tx=sim.command if sim else None, log_path=car_log, allow_no_echo=args.allow_no_echo,
+                  bt_reset=args.bt_reset)
+    print(f"[INFO] Car link log: {car_log}")
     car.stop()
     driver = StepDriver(car, prof["step_s"], prof["settle_s"])
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path = LOG_DIR / f"run_{prof['name']}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+    log_path = LOG_DIR / f"run_{prof['name']}_{stamp}.csv"
     ctrl = Controller(src, prof, driver, log_path)
     ctrl.can_arm = lambda: car.usable
     ctrl.car_event = car.setup_note                      # first log row: turning-speed commands sent
@@ -281,7 +289,7 @@ def main():
             pygame.display.flip()
     finally:
         shutdown(screen if "screen" in locals() else None, driver, ctrl, src, car)
-        print(f"[INFO] Log saved: {log_path}")
+        print(f"[INFO] Log saved: {log_path}  (car link: {car_log})")
 
 
 def shutdown(screen, driver, ctrl, src, car):

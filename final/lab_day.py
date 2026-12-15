@@ -366,7 +366,8 @@ def step_drive(args, ctx) -> bool:
         if mode == "sim":
             code = run_module(module, *base, "--mock-car", "--sim")
         else:
-            code = run_module(module, *base, "--car-name", args.car_name,
+            code = run_module(module, *base, "--car-name", args.car_name, "--bt-reset", args.bt_reset,
+                              *(["--allow-no-echo"] if args.allow_no_echo else []),
                               *(["--port", args.port] if args.port else []))
         if code != 0:
             print(f"  [錯誤] {module} 結束碼 {code}；若是車子連不上，確認藍牙已配對、車名（--car-name）或 COM port（--port）正確。")
@@ -393,6 +394,10 @@ def main():
     p.add_argument("--stream", default=None, help="LSL stream name keyword, e.g. Cygnus")
     p.add_argument("--port", default=None, help="Car serial port, e.g. COM7 (default: find --car-name, then scan)")
     p.add_argument("--car-name", default=CAR_NAME, help=f"Bluetooth name of the car (default {CAR_NAME})")
+    p.add_argument("--allow-no-echo", action="store_true",
+                   help="Allow arming although the car never answered (a lost link then cannot be detected)")
+    p.add_argument("--bt-reset", choices=("auto", "off"), default="auto",
+                   help="auto (default): after 3 failed reconnect rounds turn Windows Bluetooth off and on")
     p.add_argument("--car", choices=("ask", "sim", "real"), default="ask",
                    help="Test drive with the simulated car, the real car, or ask (default)")
     p.add_argument("--mock-eeg", action="store_true", help="Synthetic EEG (no headset)")
