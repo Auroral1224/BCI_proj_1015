@@ -68,7 +68,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from core import CarController
-from final.config import SPEED_DOWN_CMD, SPEED_UP_CMD
+from final.config import FWD_SPEED_DOWN_CMD, SPEED_DOWN_CMD, SPEED_UP_CMD
 
 try:
     import serial
@@ -210,17 +210,18 @@ def power_warnings(timeout_s: float = 15.0) -> List[str]:
 
 
 def speed_kwargs(prof: dict) -> dict:
-    """CarLink keyword arguments for the profile's turning speed (profile "car" section)."""
+    """CarLink keyword arguments for the profile's speed setup (profile "car" section)."""
     car = prof.get("car", {})
     return {"speed_down": int(car.get("turn_speed_down", 0) or 0),
-            "reset_up": int(car.get("turn_speed_reset_up", 0) or 0)}
+            "reset_up": int(car.get("turn_speed_reset_up", 0) or 0),
+            "fwd_speed_down": int(car.get("forward_speed_down", 0) or 0)}
 
 
 class CarLink:
     def __init__(self, port: Optional[str] = None, mock: bool = False, car_name: Optional[str] = None,
                  heartbeat_s: float = 0.25, timeout_s: float = 0.8, reconnect_s: float = 2.0,
                  baudrate: int = 9600, verbose: bool = True, speed_down: int = 0, reset_up: int = 0,
-                 on_tx: Optional[Callable[[str], None]] = None, setup_gap_s: float = 0.1,
+                 fwd_speed_down: int = 0, on_tx: Optional[Callable[[str], None]] = None, setup_gap_s: float = 0.1,
                  log_path: Optional[Path] = None, allow_no_echo: bool = False, bt_reset: str = "auto",
                  reopen_delay_s: float = 1.0, open_timeout_s: float = 8.0, probe_tries: int = 3,
                  bt_reset_after: int = 3, mock_echo: bool = True, stop_retry_s: float = 0.2,
@@ -257,9 +258,10 @@ class CarLink:
         self._reconnecting = False                   # link back, but the STOPs / speed setup not yet sent
         self._running = True
         self.speed_down, self.reset_up = max(0, int(speed_down)), max(0, int(reset_up))
+        self.fwd_speed_down = max(0, int(fwd_speed_down))
         self.setup_gap_s = setup_gap_s
         self.on_tx: List[Callable[[str], None]] = [on_tx] if on_tx else []   # every command written
-        self.speed_sent = {SPEED_UP_CMD: 0, SPEED_DOWN_CMD: 0}               # every '7' / '8' written (logs)
+        self.speed_sent = {SPEED_UP_CMD: 0, SPEED_DOWN_CMD: 0, FWD_SPEED_DOWN_CMD: 0}  # speed cmds written (logs)
         self.setup_note = ""                         # e.g. "speed 7x5 8x3" after the last setup
         self.allow_no_echo = allow_no_echo
         self.bt_reset_mode = bt_reset                # "auto" | "off"
@@ -421,14 +423,15 @@ class CarLink:
         self._say("[CAR] no car found - will keep trying (pair / power on the car)", red=True)
 
     def _speed_setup(self) -> bool:
-        """Turning-speed commands after a connect (the car is stopped; the program cannot arm yet)."""
-        if not (self.reset_up or self.speed_down):
+        """Speed-setup commands after a connect (the car is stopped; the program cannot arm yet)."""
+        if not (self.reset_up or self.speed_down or self.fwd_speed_down):
             return True
         if self.last_command not in (None, "0"):     # never while driving (cannot happen right after a connect)
             self._say("[CAR] speed setup skipped: the car is not stopped", red=True)
             return False
-        n = {SPEED_UP_CMD: 0, SPEED_DOWN_CMD: 0}
-        for cmd, count in ((SPEED_UP_CMD, self.reset_up), (SPEED_DOWN_CMD, self.speed_down)):
+        n = {SPEED_UP_CMD: 0, SPEED_DOWN_CMD: 0, FWD_SPEED_DOWN_CMD: 0}
+        for cmd, count in ((SPEED_UP_CMD, self.reset_up), (SPEED_DOWN_CMD, self.speed_down),
+                           (FWD_SPEED_DOWN_CMD, self.fwd_speed_down)):
             for _ in range(count):
                 if not self._write(cmd):
                     break
@@ -436,11 +439,13 @@ class CarLink:
                 time.sleep(self.setup_gap_s)
         self._write("0")
         self.last_command = "0"
-        self.setup_note = f"speed {SPEED_UP_CMD}x{n[SPEED_UP_CMD]} {SPEED_DOWN_CMD}x{n[SPEED_DOWN_CMD]}"
+        self.setup_note = (f"speed {SPEED_UP_CMD}x{n[SPEED_UP_CMD]} {SPEED_DOWN_CMD}x{n[SPEED_DOWN_CMD]}"
+                           + (f" {FWD_SPEED_DOWN_CMD}x{n[FWD_SPEED_DOWN_CMD]}" if self.fwd_speed_down else ""))
         self._event("speed_setup", self.setup_note)
-        self._say(f"[CAR] turning speed set: sent '{SPEED_UP_CMD}' x {n[SPEED_UP_CMD]}, "
-                  f"'{SPEED_DOWN_CMD}' x {n[SPEED_DOWN_CMD]}")
-        return n[SPEED_UP_CMD] == self.reset_up and n[SPEED_DOWN_CMD] == self.speed_down
+        self._say(f"[CAR] speed set: sent '{SPEED_UP_CMD}' x {n[SPEED_UP_CMD]}, "
+                  f"'{SPEED_DOWN_CMD}' x {n[SPEED_DOWN_CMD]}, '{FWD_SPEED_DOWN_CMD}' x {n[FWD_SPEED_DOWN_CMD]}")
+        return (n[SPEED_UP_CMD] == self.reset_up and n[SPEED_DOWN_CMD] == self.speed_down
+                and n[FWD_SPEED_DOWN_CMD] == self.fwd_speed_down)
 
     def _reconnect(self) -> bool:
         """One round over the candidate ports."""

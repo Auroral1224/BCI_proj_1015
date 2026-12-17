@@ -29,6 +29,7 @@ CAR_NAME = "CECNL1"
 # Car firmware commands that change the turning speed (12/15; effect per command, limits and
 # whether it survives a power cycle / Bluetooth reconnect are unknown - measure in the lab)
 SPEED_UP_CMD, SPEED_DOWN_CMD = "7", "8"
+FWD_SPEED_DOWN_CMD = "6"
 
 DEFAULT_PROFILE = {
     "name": "default",
@@ -84,6 +85,11 @@ DEFAULT_PROFILE = {
         "clench_release_s": 0.2,       # below threshold this long before the next clench counts
         "pause_hold_s": 1.5,           # clench held this long = pause / resume (no step); then a normal
                                        # clench fires on release. 0 = no pause gesture (fires at clench_min_s)
+        "throttle_hold_s": 0.0,        # >0: clench held this long = continuous throttle (release = STOP),
+                                       # replacing pause_hold_s (use SPACE to arm / disarm)
+        "throttle_action": "forward",  # continuous action while throttle is held ("forward")
+        "throttle_pulse_s": 0.0,       # >0: while throttle is held, step for this long then rest throttle_pause_s
+        "throttle_pause_s": 0.0,       # (prevents weak-battery brownout / BT drop and keeps echo fresh)
         "blink_channel": "Fp1",
         "blink_uv": 80.0,              # blink peak height on the low-passed blink channel
         "combo_gap_s": 0.7,            # blinks closer than this belong to the same combo

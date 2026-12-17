@@ -79,13 +79,15 @@ class ClenchDetector:
         self.thr = hp["clench_uv"]
         self.n_min = int(hp["clench_min_s"] * fs)
         self.n_release = int(hp["clench_release_s"] * fs)
-        self.n_hold = int(float(hp.get("pause_hold_s") or 0.0) * fs)    # 0 = no pause gesture
-        # fire on release: needed to tell a clench from a hold, and to count clench combos
-        self.on_release = bool(self.n_hold) or on_release
+        self.n_throttle = int(float(hp.get("throttle_hold_s") or 0.0) * fs)  # >0: long clench = continuous throttle
+        self.n_hold = 0 if self.n_throttle else int(float(hp.get("pause_hold_s") or 0.0) * fs)  # 0 = no pause gesture
+        # fire on release: needed to tell a clench from a hold / throttle, and to count clench combos
+        self.on_release = bool(self.n_hold) or bool(self.n_throttle) or on_release
         self.last_hit: Optional[Tuple[int, int]] = None   # (start, drop) sample of the last "clench"
         self.active_since: Optional[int] = None
         self.below_since: Optional[int] = None
         self.fired = False
+        self.throttling = False
         self.last_end = 0
 
     def envelope(self, x: np.ndarray) -> float:
@@ -110,6 +112,10 @@ class ClenchDetector:
                 self.active_since = end
             dur = end - self.active_since
             if self.on_release:
+                if self.n_throttle and not self.fired and dur >= self.n_throttle:
+                    self.fired = True
+                    self.throttling = True
+                    return "clench_throttle_start"
                 if self.n_hold and not self.fired and dur >= self.n_hold:
                     self.fired = True
                     return "clench_hold"
@@ -120,6 +126,10 @@ class ClenchDetector:
             if self.below_since is None:
                 self.below_since = end
             if end - self.below_since >= self.n_release:
+                if self.throttling:
+                    self.throttling = False
+                    self.active_since, self.below_since, self.fired = None, None, False
+                    return "clench_throttle_stop"
                 long_enough = self.below_since - self.active_since >= self.n_min
                 fire = self.on_release and not self.fired and long_enough
                 if fire:
@@ -203,11 +213,11 @@ class ClenchCombo:
     def update(self, ev: Optional[str], end: int, det: ClenchDetector) -> list:
         """ev: the ClenchDetector event of this update (or None). Returns [(event, sample)]."""
         done = []
-        if ev == "clench_hold":
+        if ev in ("clench_hold", "clench_throttle_start", "clench_throttle_stop"):
             if self.hits:
                 self.cancelled_t = end
             self.hits, self.chained = [], False
-            done.append(("clench_hold", end))
+            done.append((ev, end))
             return done
         if ev == "clench" and det.last_hit is not None:
             start, drop = det.last_hit
@@ -488,6 +498,9 @@ class HybridDetector:
         if self.valid.any():
             self.env = self.clench.envelope(raw[self.valid])
             ev = self.clench.update(self.env, end)
+        elif self.clench.throttling:
+            self.env = 0.0
+            ev = self.clench.update(0.0, end)
         if self.ccombo is not None:
             events += self.ccombo.update(ev, end, self.clench)
         elif ev:
@@ -549,6 +562,10 @@ class HybridController(threading.Thread):
         self.n_need = max(self.det.n_need, self.ssvep.n_need if self.ssvep else 0)   # samples per update
         self.armed = False
         self.running = True
+        self.throttle_label = str(self.hp.get("throttle_action") or "forward")
+        self.throttle_pulse_s = float(self.hp.get("throttle_pulse_s") or 0.0)
+        self.throttle_pause_s = float(self.hp.get("throttle_pause_s") or 0.0)
+        self.throttle_want = False
         self.last_event, self.last_event_t = "", 0.0
         self.last_blink_t = 0.0
         self.history: List[dict] = []             # every decided action (for tests / display)
@@ -574,6 +591,7 @@ class HybridController(threading.Thread):
             return False
         self.armed = on
         if not on:
+            self.throttle_want = False
             self.pending.clear()
             self.driver.stop()
         if why:
@@ -605,6 +623,31 @@ class HybridController(threading.Thread):
         return self.driver.busy or time.time() - self.driver.last_done < self.prof["refractory_s"]
 
     def act(self, event: str, sample: int) -> Tuple[str, bool]:
+        if event == "clench_throttle_start":
+            if self.armed:
+                self.throttle_want = True
+                self.pending.clear()
+                ex = self.driver.start_continuous(self.throttle_label, self.throttle_pulse_s,
+                                                  self.throttle_pause_s)
+            else:
+                ex = False
+            with self.lock:
+                self.history.append({"t": time.time(), "sample": sample, "end": self.src.n_total - 1,
+                                     "event": event, "label": self.throttle_label, "executed": ex})
+            self.last_event = f"THROTTLE -> {self.throttle_label.upper()}" + (
+                "" if ex else ("  [not armed]" if not self.armed else "  [waiting]"))
+            self.last_event_t = time.time()
+            return self.throttle_label, ex
+        if event == "clench_throttle_stop":
+            self.throttle_want = False
+            self.pending.clear()
+            was = getattr(self.driver, "throttling", False)
+            self.driver.stop_continuous()
+            with self.lock:
+                self.history.append({"t": time.time(), "sample": sample, "end": self.src.n_total - 1,
+                                     "event": event, "label": "stop", "executed": was})
+            self.last_event, self.last_event_t = "THROTTLE -> STOP", time.time()
+            return ("stop" if was else ""), was
         if event == "clench_hold":              # pause gesture: toggle armed, never a step
             label = "resume" if not self.armed else "pause"
             ok = self.set_armed(not self.armed, "CLENCH HOLD -> " + ("PAUSED" if label == "pause" else "ARMED"))
@@ -614,7 +657,7 @@ class HybridController(threading.Thread):
             return (label if ok else ""), False
         label = self.actions.get(event, "")
         executed = queued = False
-        if label and self.armed:
+        if label and self.armed and not self.throttle_want and not getattr(self.driver, "throttling", False):
             if self._blocked():                 # previous step still running: send this one right after it
                 self.pending.append((event, label, sample, time.time()))
                 queued = True
@@ -637,6 +680,18 @@ class HybridController(threading.Thread):
     def flush_pending(self, end: int) -> list:
         """Send a queued command once the previous step is done (dropped after queue_s or when disarmed)."""
         rows = []
+        if self.throttle_want:
+            if self.armed and not getattr(self.driver, "throttling", False) and not self.driver.busy:
+                ex = self.driver.start_continuous(self.throttle_label, self.throttle_pulse_s,
+                                                  self.throttle_pause_s)
+                if ex:
+                    with self.lock:
+                        self.history.append({"t": time.time(), "sample": end, "end": end,
+                                             "event": "clench_throttle_start:queued",
+                                             "label": self.throttle_label, "executed": True})
+                    self.last_event, self.last_event_t = f"THROTTLE -> {self.throttle_label.upper()}", time.time()
+                    rows.append(("clench_throttle_start:queued", self.throttle_label, True))
+            return rows
         while self.pending:
             event, label, sample, t = self.pending[0]
             if not self.armed or time.time() - t > self.hp.get("queue_s", 1.5):

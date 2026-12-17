@@ -29,10 +29,15 @@ class StepDriver:
         self.refused_t = 0.0
         self._busy = threading.Event()
         self._abort = threading.Event()
+        self._continuous: Optional[str] = None  # label held in continuous throttle mode
 
     @property
     def busy(self) -> bool:
-        return self._busy.is_set()
+        return self._busy.is_set() or self._continuous is not None
+
+    @property
+    def throttling(self) -> bool:
+        return self._continuous is not None
 
     def _link_ok(self) -> bool:
         can_move = getattr(self.car, "can_move", None)       # CarLink: car answered within fresh_s
@@ -70,7 +75,66 @@ class StepDriver:
             self.current = None
             self._busy.clear()
 
+    def start_continuous(self, label: str, pulse_s: float = 0.0, pause_s: float = 0.0) -> bool:
+        """Start continuous or pulsed motion (e.g. throttle forward) until stop_continuous() / stop()."""
+        if self._continuous == label:
+            return True
+        if self.busy or label not in CAR_CMD:
+            return False
+        if not self._link_ok():
+            self._refuse()
+            return False
+        if pulse_s > 0.0:
+            self._continuous = label
+            self._busy.set()
+            self._abort.clear()
+            threading.Thread(target=self._run_pulsed, args=(label, pulse_s, max(0.05, pause_s)), daemon=True).start()
+            return True
+        if self.car.send_command(CAR_CMD[label], force=True) is False:
+            self.car.send_command("0", force=True)
+            self._refuse()
+            return False
+        self._continuous = label
+        self.current = label
+        self.n_steps += 1
+        return True
+
+    def _run_pulsed(self, label: str, pulse_s: float, pause_s: float):
+        """Repeat short move + rest pulses while throttle is held (battery- & Bluetooth-friendly)."""
+        try:
+            while self._continuous == label and not self._abort.is_set():
+                if not self._link_ok():
+                    self._refuse()
+                    break
+                if self.car.send_command(CAR_CMD[label], force=True) is False:
+                    self.car.send_command("0", force=True)
+                    self._refuse()
+                    break
+                self.current = label
+                self.n_steps += 1
+                self._abort.wait(pulse_s)
+                self.car.send_command("0", force=True)
+                self.current = None
+                self.last_done = time.time()
+                if self._continuous != label or self._abort.is_set():
+                    break
+                self._abort.wait(pause_s)
+        finally:
+            self._continuous = None
+            self.current = None
+            self._busy.clear()
+
+    def stop_continuous(self):
+        """Stop continuous / pulsed motion immediately."""
+        if self._continuous is not None:
+            self._continuous = None
+            self._abort.set()
+            self.current = None
+            self.last_done = time.time()
+            self.car.send_command("0", force=True)
+
     def stop(self):
+        self._continuous = None
         self._abort.set()
         self.car.send_command("0", force=True)
         self.current = None

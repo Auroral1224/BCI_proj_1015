@@ -88,7 +88,13 @@ def main():
     acts = active_actions(hp, args.turns)
     combos = args.turns != "ssvep" and clench_combos(hp)
     blinks_on = args.turns != "ssvep" and uses_blinks(hp)
-    print("[INFO] Mapping: " + ", ".join(f"{EVENT_NAMES.get(k, k)} = {v.upper()}" for k, v in acts.items())
+    throttle_s = float(hp.get("throttle_hold_s") or 0.0)
+    throttle_lb = str(hp.get("throttle_action") or "forward")
+    th_pulse = float(hp.get("throttle_pulse_s") or 0.0)
+    th_pause = float(hp.get("throttle_pause_s") or 0.0)
+    th_desc = f"pulse {th_pulse:g}s/{th_pause:g}s" if th_pulse > 0 else "continuous"
+    print("[INFO] Mapping: " + (f"CLENCH HOLD >= {throttle_s:g}s = {throttle_lb.upper()} ({th_desc}), " if throttle_s else "")
+          + ", ".join(f"{EVENT_NAMES.get(k, k)} = {v.upper()}" for k, v in acts.items())
           + ("; LEFT / RIGHT by SSVEP" if args.turns == "ssvep" else "")
           + (f"; pause >= {hp['clench_combo_gap_s']:g} s between commands" if combos else ""))
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
@@ -110,7 +116,7 @@ def main():
     car.on_lost.append(ctrl.link_lost)
     car.on_reconnect.append(ctrl.link_back)
     ctrl.start()
-    hold_s = float(hp.get("pause_hold_s") or 0.0)
+    hold_s = 0.0 if throttle_s else float(hp.get("pause_hold_s") or 0.0)
 
     screen = st.open_window(args.windowed, "Hybrid BCI Car")
     w, h = screen.get_size()
@@ -191,10 +197,21 @@ def main():
                      st.GREEN if ctrl.armed else st.YELLOW, "midtop")
             y += big.font.get_linesize() + 10
             held = ctrl.det.clench.hold_s(src.fs)
-            if hold_s and held >= 0.5:                                  # pause gesture in progress
+            if throttle_s and (driver.throttling or held >= 0.15):
+                if driver.throttling:
+                    small.draw(screen, f"THROTTLE ON ({held:3.1f} s) -> {throttle_lb.upper()} (release to STOP)",
+                               (w // 2, y), st.GREEN, "midtop")
+                else:
+                    small.draw(screen, f"clench held {held:3.2f} / {throttle_s:g} s -> THROTTLE",
+                               (w // 2, y), st.CYAN, "midtop")
+            elif hold_s and held >= 0.5:                                  # pause gesture in progress
                 small.draw(screen, f"clench held {held:3.1f} / {hold_s:g} s -> "
                                    + ("PAUSE" if ctrl.armed else "RESUME"), (w // 2, y), st.CYAN, "midtop")
             y += small.font.get_linesize() + 4
+            if throttle_s:
+                small.draw(screen, f"{'HOLD>=' + f'{throttle_s:g}s':>9} = {throttle_lb.upper()} ({th_desc})",
+                           (px, y), st.GREEN if driver.throttling else st.WHITE)
+                y += small.font.get_linesize() + 2
             for key, label in acts.items():
                 active = driver.current == label
                 small.draw(screen, f"{EVENT_NAMES.get(key, key):>9} = {label.upper()}", (px, y),
