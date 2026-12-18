@@ -1,0 +1,81 @@
+{
+  "name": "test_clench_083705_turn_tuned",
+  "freqs": {
+    "left": 9.0,
+    "forward": 12.0,
+    "right": 15.0
+  },
+  "channels": [
+    "O1",
+    "O2",
+    "Pz"
+  ],
+  "harmonics": 3,
+  "fbcca": true,
+  "window_s": 2.0,
+  "update_s": 0.2,
+  "baseline": {},
+  "score_threshold": 0.15,
+  "margin": 0.03,
+  "votes": 3,
+  "refractory_s": 0.5,
+  "step_s": {
+    "forward": 0.15,
+    "left": 0.18,
+    "right": 0.18
+  },
+  "settle_s": 0.3,
+  "car": {
+    "turn_speed_down": 0,
+    "turn_speed_reset_up": 0,
+    "forward_speed_down": 0
+  },
+  "hybrid": {
+    "turns_by": "clench",
+    "actions": {
+      "clench": "forward",
+      "clench2": "right",
+      "clench3": "left",
+      "blink2": "left",
+      "blink_long": "right"
+    },
+    "mixed_actions": {
+      "clench": "forward",
+      "alpha": "forward",
+      "clench2": "right",
+      "blink2": "left",
+      "clench3": "left"
+    },
+    "alpha_channels": [
+      "O1",
+      "O2"
+    ],
+    "alpha_ratio": 0.762,
+    "alpha_win_s": 1.0,
+    "alpha_hold_s": 0.3,
+    "alpha_release_s": 0.5,
+    "clench_combo_gap_s": 0.6,
+    "clench_band": [
+      30.0,
+      200.0
+    ],
+    "clench_uv": 34.27,
+    "clench_min_s": 0.12,
+    "clench_release_s": 0.05,
+    "pause_hold_s": 1.5,
+    "throttle_hold_s": 0.0,
+    "throttle_action": "forward",
+    "throttle_pulse_s": 0.0,
+    "throttle_pause_s": 0.0,
+    "blink_channel": "Fp2",
+    "blink_uv": 63.1,
+    "combo_gap_s": 0.81,
+    "combo_lock_s": 0.15,
+    "long_blink_s": 0.8,
+    "long_blink_uv": 150.0,
+    "queue_s": 1.5,
+    "blink_guard_s": 0.3,
+    "blink_guard_level": 1.0,
+    "update_s": 0.05
+  }
+}
